@@ -1,14 +1,22 @@
-# Auto Photo
+# Auto Photo · Linux v0.6 候选版
+
+[摄影工作流设计与版本规划](docs/ROADMAP.md) · [工作流与验收](docs/WORKFLOW.md) · [双模型评测](docs/EVALUATION.md)
 
 面向 Linux x86_64 的本地摄影工作区。用中文表达找图、选片和修图要求，在照片上确认范围、检查试色并交付。客户端使用 Go、MyGo Native 和进程内 SQLite FTS5。日常浏览不需要网络、账号和显影器。
 
 **直接运行**　解压发布包后打开 `auto-photo`。也可运行 `install.sh` 加入当前用户的应用菜单。详细步骤见[安装与使用](docs/INSTALL.md)。
 
-**范围**　首层目录索引 Sony ARW 和 JPEG。修图输入为 ARW，使用 RawTherapee CLI 5.13。原片及已有侧车只读。成片使用带 sRGB ICC 的 4:4:4 JPEG。模型通过 Chat Completions 或 Responses 工作。只向已授权连接发送重新编码、去元数据的预览。导出要求支持安全硬链接的目标文件系统。
+**范围**　默认索引目录首层，可开启递归。支持 Sony ARW、可校验的 CFA DNG 和 JPEG 修图，使用 RawTherapee CLI 5.13。原片及已有侧车只读。原尺寸预设交付 4:4:4 sRGB JPEG，分享和预览预设交付 4:2:0 sRGB JPEG。模型通过 Chat Completions 或 Responses 工作。只向已授权连接发送重新编码、去元数据的预览。导出要求支持安全硬链接的目标文件系统。
+
+## 一组照片怎样交付
+
+1. 加入目录。在图库点「本地初筛」即可离线比较连拍。点「选片」可在授权后让模型推荐，按 P 或 X 调整名单。
+2. 选择风格和强度，点「修图」或「三种试色」。在创作空间按住 B 看基准，拖动分割线或切换版本。默认需要逐次授权。
+3. 采用试色后逐张检查提示，个别照片可以单独修订。用交付清单汇集不同版本，核对后导出。详见[使用提示](docs/INSTALL.md#使用提示)和[第二代显影](docs/RENDERING-V2.md)。
 
 ## 体验多场景样片
 
-当前工作区中的 `dist/open-color24.sh` 打开独立的演示图库。包括 8 个相册、24 份来自不同摄影师的 Sony ARW、24 套真实识别与显影记录。查看照片后打开「整理与信息」，点选已有版本，再点「打开对比」。也可以从创作空间按样片名打开任务。全部结果可离线查看，演示库没有模型密钥或用户的私人照片。
+当前工作区中的 `dist/open-color24.sh` 打开独立的演示图库。包括 8 个相册、24 份来自不同摄影师的 Sony ARW、24 套真实识别与显影记录。查看照片后打开「整理与信息」，点选已有版本，再点「打开对比」。也可以从任务中心按样片名定位作品，点「在创作空间打开」。全部结果可离线查看，演示库没有模型密钥或用户的私人照片。
 
 - [原图出处、预览与摄影作者](docs/SAMPLES.md) · [双模型盲评](docs/EVALUATION.md) · [独立图库截图](docs/samples/library.png)
 - [从照片打开版本](docs/samples/inspector.png) · [双图对比](docs/samples/compare.png)

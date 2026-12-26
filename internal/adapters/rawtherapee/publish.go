@@ -1,6 +1,7 @@
 package rawtherapee
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,8 +25,40 @@ const publishPrefix = ".autophoto-publish-"
 // Persist the original export request before calling Prepare and the returned
 // intent before calling Publish.
 func Prepare(candidate Candidate, target string) (PublishIntent, error) {
-	if !validSHA(candidate.SHA256) || !filepath.IsAbs(target) || !jpegExtension(target) {
+	return prepareCopy(context.Background(), candidate, target)
+}
+
+func prepareCopy(ctx context.Context, candidate Candidate, target string) (PublishIntent, error) {
+	if !validSHA(candidate.SHA256) {
 		return PublishIntent{}, errors.New("delivery requires a checked JPEG and an absolute JPEG target")
+	}
+	return prepare(target, func(temp *os.File) (string, error) {
+		source, err := os.OpenFile(candidate.Path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return "", err
+		}
+		defer source.Close()
+		info, err := source.Stat()
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 128<<20 {
+			return "", errors.New("candidate is not a supported regular file")
+		}
+		hash := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(temp, hash), io.LimitReader(contextReader{ctx, source}, (128<<20)+1)); err != nil {
+			return "", err
+		}
+		if hex.EncodeToString(hash.Sum(nil)) != candidate.SHA256 {
+			return "", errors.New("candidate changed after checking")
+		}
+		return candidate.SHA256, nil
+	})
+}
+
+func prepare(target string, write func(*os.File) (string, error)) (PublishIntent, error) {
+	if !filepath.IsAbs(target) || !jpegExtension(target) {
+		return PublishIntent{}, errors.New("delivery requires an absolute JPEG target")
 	}
 	target = filepath.Clean(target)
 	directory, err := filepath.EvalSymlinks(filepath.Dir(target))
@@ -43,18 +76,6 @@ func Prepare(candidate Candidate, target string) (PublishIntent, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return PublishIntent{}, err
 	}
-	source, err := os.OpenFile(candidate.Path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return PublishIntent{}, err
-	}
-	defer source.Close()
-	info, err := source.Stat()
-	if err != nil {
-		return PublishIntent{}, err
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 128<<20 {
-		return PublishIntent{}, errors.New("candidate is not a supported regular file")
-	}
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return PublishIntent{}, err
@@ -71,12 +92,9 @@ func Prepare(candidate Candidate, target string) (PublishIntent, error) {
 			root.Remove(name)
 		}
 	}()
-	hash := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(temp, hash), io.LimitReader(source, (128<<20)+1)); err != nil {
+	digest, err := write(temp)
+	if err != nil {
 		return PublishIntent{}, err
-	}
-	if hex.EncodeToString(hash.Sum(nil)) != candidate.SHA256 {
-		return PublishIntent{}, errors.New("candidate changed after checking")
 	}
 	if err := temp.Sync(); err != nil {
 		return PublishIntent{}, err
@@ -93,7 +111,7 @@ func Prepare(candidate Candidate, target string) (PublishIntent, error) {
 	}
 	id := stat.Sys().(*syscall.Stat_t)
 	keep = true
-	return PublishIntent{Target: target, Temporary: filepath.Join(directory, name), SHA256: candidate.SHA256, Device: uint64(id.Dev), Inode: id.Ino}, nil
+	return PublishIntent{Target: target, Temporary: filepath.Join(directory, name), SHA256: digest, Device: uint64(id.Dev), Inode: id.Ino}, nil
 }
 
 // Publish uses an atomic no-overwrite directory operation and rereads the

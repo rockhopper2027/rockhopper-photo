@@ -14,9 +14,9 @@ import (
 // Quoted names can include whitespace, full-width punctuation and Chinese.
 // Unresolved explicit references stop dispatch before any text leaves the app.
 var (
-	quotedFile    = regexp.MustCompile(`(?i)[「“"]([^」”"\r\n/\\]+[.](?:arw|jpe?g))[」”"]`)
-	filename      = regexp.MustCompile(`(?i)[a-z0-9_][-a-z0-9_.]*[.](?:arw|jpe?g)\b`)
-	fileExtension = regexp.MustCompile(`(?i)[.](?:arw|jpe?g)\b`)
+	quotedFile    = regexp.MustCompile(`(?i)[「“"]([^」”"\r\n/\\]+[.](?:arw|dng|jpe?g))[」”"]`)
+	filename      = regexp.MustCompile(`(?i)[a-z0-9_][-a-z0-9_.]*[.](?:arw|dng|jpe?g)\b`)
+	fileExtension = regexp.MustCompile(`(?i)[.](?:arw|dng|jpe?g)\b`)
 	albumName     = regexp.MustCompile(`相册\s*[「“"]([^」”"\r\n]+)[」”"]`)
 )
 

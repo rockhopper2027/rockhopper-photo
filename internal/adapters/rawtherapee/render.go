@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"autophoto/internal/adapters/media"
 )
 
 var cliVersion = regexp.MustCompile(`(?m)^RawTherapee, version (5\.13(?:\.\d+)?), command line\.`)
@@ -97,8 +99,16 @@ func (e Engine) Render(ctx context.Context, request RenderRequest) (Candidate, e
 	if err := request.Plan.Validate(request.Protection); err != nil {
 		return Candidate{}, err
 	}
-	if !strings.EqualFold(filepath.Ext(request.Source), ".arw") || !validSHA(request.SourceSHA256) {
-		return Candidate{}, errors.New("render requires an ARW and its approved SHA-256")
+	extension := strings.ToLower(filepath.Ext(request.Source))
+	if !supportedSource(request.Source) || !validSHA(request.SourceSHA256) {
+		return Candidate{}, errors.New("render requires an ARW, DNG, or JPEG and its approved SHA-256")
+	}
+	version := request.ProfileVersion
+	if version == "" {
+		version = ProfileVersion
+	}
+	if version != ProfileVersion && (version != LegacyProfileVersion || extension != ".arw" || request.Plan.hasV2Adjustments()) {
+		return Candidate{}, errors.New("source or adjustments are incompatible with the requested profile version")
 	}
 	if !filepath.IsAbs(e.Path) || e.Version == "" || !validSHA(e.BinarySHA256) {
 		return Candidate{}, errors.New("render requires a probed engine")
@@ -135,13 +145,43 @@ func (e Engine) Render(ctx context.Context, request RenderRequest) (Candidate, e
 			os.RemoveAll(directory)
 		}
 	}()
-	input := filepath.Join(directory, "source.arw")
+	input := filepath.Join(directory, "source"+extension)
 	if err := copySource(ctx, request.Source, input, request.SourceSHA256); err != nil {
 		return Candidate{}, err
 	}
 	defer os.Remove(input)
+	settings := profile(request.Plan)
+	switch extension {
+	case ".jpg", ".jpeg":
+		metadata, err := media.Inspect(ctx, input)
+		if err != nil {
+			return Candidate{}, err
+		}
+		width, height := metadata.Width, metadata.Height
+		if metadata.Orientation >= 5 {
+			width, height = height, width
+		}
+		if width != request.Protection.Width || height != request.Protection.Height {
+			return Candidate{}, errors.New("JPEG orientation or dimensions differ from the approved frame")
+		}
+		request.Protection.ExactDimensions = true
+		settings = append(settings, jpegOrientationProfile(metadata.Orientation)...)
+	case ".dng":
+		width, height, err := media.RAWDimensions(ctx, input)
+		if err != nil {
+			return Candidate{}, err
+		}
+		margin := 0
+		if request.Protection.ExactDimensions {
+			// A checked baseline may include a few additional active pixels.
+			margin = rawReferenceMargin
+		}
+		if !matchesReference(request.Protection.Width, request.Protection.Height, width, height, margin) {
+			return Candidate{}, errors.New("DNG dimensions differ from the approved frame")
+		}
+	}
 	pp3 := filepath.Join(directory, "parameters.pp3")
-	if err := os.WriteFile(pp3, profile(request.Plan), 0600); err != nil {
+	if err := os.WriteFile(pp3, settings, 0600); err != nil {
 		return Candidate{}, err
 	}
 	output := filepath.Join(directory, "candidate.jpg")
@@ -158,7 +198,7 @@ func (e Engine) Render(ctx context.Context, request RenderRequest) (Candidate, e
 	if err := ctx.Err(); err != nil {
 		return Candidate{}, err
 	}
-	candidate.Profile, candidate.EngineVersion, candidate.ProfileVersion = pp3, e.Version, ProfileVersion
+	candidate.Profile, candidate.EngineVersion, candidate.ProfileVersion = pp3, e.Version, version
 	for _, name := range []string{"config", "cache", "home", "tmp"} {
 		if err := os.RemoveAll(filepath.Join(directory, name)); err != nil {
 			return Candidate{}, err
@@ -166,6 +206,10 @@ func (e Engine) Render(ctx context.Context, request RenderRequest) (Candidate, e
 	}
 	complete = true
 	return candidate, nil
+}
+
+func supportedSource(path string) bool {
+	return media.IsRAW(path) || jpegExtension(path)
 }
 
 func copySource(ctx context.Context, source, target, expected string) error {
@@ -179,7 +223,7 @@ func copySource(ctx context.Context, source, target, expected string) error {
 		return err
 	}
 	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 256<<20 {
-		return errors.New("invalid or unsupported RAW input size")
+		return errors.New("invalid or unsupported source file size")
 	}
 	output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {

@@ -3,6 +3,8 @@ package media
 import (
 	"context"
 	"image"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -39,3 +41,14 @@ type Result struct {
 }
 
 type Developer func(ctx context.Context, path string) (image.Image, error)
+
+// IsRAW reports whether the path uses a supported RAW extension. The media
+// readers still verify the file contents before using them.
+func IsRAW(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".arw", ".dng":
+		return true
+	default:
+		return false
+	}
+}

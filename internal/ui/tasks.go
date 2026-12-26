@@ -53,27 +53,54 @@ func (a *Desktop) proposeOnce(kind, prompt string, refs []domain.Ref, parent int
 		return
 	}
 	if strings.TrimSpace(prompt) == "" {
-		prompt = map[string]string{jobs.Inspect: "识别主体、场景、活动、光线、色彩与构图", jobs.Select: "按场景分组，每组推荐一张", jobs.Edit: "自然通透，保留构图和真实质感"}[kind]
+		prompt = map[string]string{jobs.Inspect: "识别主体、场景、活动、光线、色彩与构图", jobs.Select: "按场景分组，每组推荐一张", jobs.LocalSelect: "本地检查相似画面、纹理与曝光，不发送照片", jobs.Edit: "自然通透，保留构图和真实质感"}[kind]
 	}
 	trials := 0
 	if kind == jobs.Edit {
 		trials = max(0, slices.Index([]string{"跳过试色", "试色 1 张", "试色 2 张", "试色 3 张"}, a.trialCount))
 	}
+	opts := a.editOptions(parent, trials, request)
+	if kind == jobs.Edit {
+		prompt = a.style.Instruction(prompt, a.reference)
+	}
+	a.startProposal(kind, prompt, refs, opts)
+}
+func (a *Desktop) startProposal(kind, prompt string, refs []domain.Ref, opts jobs.EditOptions) {
+	if a.submitting {
+		return
+	}
 	a.submitting = true
 	refs = slices.Clone(refs)
 	a.work(func() error {
 		defer a.post(func() { a.submitting = false })
-		j, err := a.w.Jobs.CreateOnce(a.ctx, kind, prompt, refs, parent, trials, request)
+		var j jobs.Job
+		var err error
+		if kind == jobs.Edit {
+			j, err = a.w.Jobs.CreateEdit(a.ctx, prompt, refs, opts)
+		} else {
+			j, err = a.w.Jobs.CreateOnce(a.ctx, kind, prompt, refs, opts.Parent, opts.Trials, opts.Request)
+		}
 		if err != nil {
 			return err
 		}
 		_ = a.w.Record(app.Message{Role: "local", Text: "已创建 " + j.Kind + " · " + j.State, Job: j.ID, Scope: refs})
 		a.post(func() {
 			a.currentJob = j.ID
+			if len(j.Items) > 0 {
+				a.focusPhoto(j.Items[0].ID)
+			}
 			a.nav(studio)
 			a.refreshMessages()
 			a.notice = ""
-			if j.Kind == jobs.Base {
+			if j.Kind == jobs.Edit {
+				a.prompt = ""
+				if a.wizard {
+					a.wizard = false
+					a.prefs.Guided = true
+					a.setPrefs()
+				}
+			}
+			if j.State == jobs.Queued && (j.Kind == jobs.Base || j.LocalOnly || j.InheritedAuthorization) {
 				a.run(j, "继续", "", 0)
 			}
 		})
@@ -83,6 +110,15 @@ func (a *Desktop) proposeOnce(kind, prompt string, refs []domain.Ref, parent int
 func (a *Desktop) run(j jobs.Job, action, dest string, index int) {
 	a.work(func() error {
 		err := a.w.Jobs.RunShown(a.ctx, j, action, dest, index)
+		if err == nil && (action == "采用" || action == "采用版本") {
+			a.post(func() {
+				for k, i := range j.Items {
+					if (action == "采用" && i.State == jobs.Trial) || (action == "采用版本" && k == index) {
+						a.feedback(j, i, true)
+					}
+				}
+			})
+		}
 		a.post(func() { a.refreshJobs(); a.reload() })
 		return err
 	})
@@ -103,7 +139,14 @@ func (a *Desktop) export(j jobs.Job) {
 			}
 			a.post(func() {
 				review := j.Grants[jobs.Reviewer]
-				a.ask(fmt.Sprintf("第 %d 版 · 复审 %s · 共 %d 张原片\n%s\n仅发布通过复审的版本，保留已有文件。", a.version(j), review.Model, len(j.Items), summary), func() { a.run(j, "导出", d, 0) })
+				if review.Model == "" {
+					review.Model = "人工或已采用版本"
+				}
+				preset := "原尺寸"
+				if j.Delivery.MaxEdge > 0 {
+					preset = fmt.Sprintf("长边 ≤ %d px · JPEG %d", j.Delivery.MaxEdge, j.Delivery.JPEGQuality)
+				}
+				a.ask(fmt.Sprintf("%s · 复审 %s · 共 %d 张原片\n%s\n仅发布已复核和采用的版本，保留已有文件。", preset, review.Model, len(j.Items), summary), func() { a.run(j, "导出", d, 0) })
 			})
 			return nil
 		})
@@ -171,6 +214,7 @@ func (a *Desktop) taskPage(c *u.Context) {
 				})
 				if b.Clicked() {
 					a.currentJob = t.ID
+					a.rounds = grantOptions[0]
 				}
 			}
 		})
@@ -185,7 +229,12 @@ func (a *Desktop) taskPage(c *u.Context) {
 			return
 		}
 		u.Scroll(c.Key(j.ID)).Grow(1).MinWidth(0).Padding(20).Gap(12).Children(func() {
-			title(c, j.Kind+"  /  "+j.State)
+			row(c).Children(func() {
+				title(c, j.Kind+"  /  "+j.State)
+				if u.Button(c, "在创作空间打开").Clicked() {
+					a.nav(studio)
+				}
+			})
 			if j.Kind == jobs.Edit {
 				v := a.version(j)
 				note := fmt.Sprintf("第 %d 版", v)
@@ -211,6 +260,7 @@ func (a *Desktop) taskPage(c *u.Context) {
 			}
 			if j.Parent != 0 && quiet(c, "打开上个版本", false).AlignSelf(u.Start).Clicked() {
 				a.currentJob = j.Parent
+				a.rounds = grantOptions[0]
 			}
 			a.jobActions(c, j)
 			for k, i := range j.Items {
@@ -222,7 +272,7 @@ func (a *Desktop) taskPage(c *u.Context) {
 func (a *Desktop) jobActions(c *u.Context, j jobs.Job) {
 	ready, send := 0, 0
 	for _, i := range j.Items {
-		if i.State == jobs.Reviewed {
+		if j.CanPublish(i) {
 			ready++
 		}
 		if i.State != jobs.Skip && i.State != jobs.Done && i.State != jobs.Delivered && i.State != jobs.Manual && i.State != jobs.Reviewed && !i.Reused {
@@ -234,23 +284,31 @@ func (a *Desktop) jobActions(c *u.Context, j jobs.Job) {
 			label(c, g.Label())
 		}
 	}
+	a.authorizationInfo(c, j)
 	if j.State == jobs.Consent {
 		u.Column(c).Padding(14).Gap(8).Background(tint).Radius(8).Children(func() {
 			u.Text(c, fmt.Sprintf("授权发送 %d 张照片的预览和本任务文字 · 共 %d 张", send, len(j.Items))).Bold()
 			label(c, "仅发送无元数据的 JPEG，长边不超过 1280 像素。人脸、地标和文字仍可被识别，服务商可能留存。")
+			if j.Kind == jobs.Select {
+				label(c, "先在本机比较相似度。长连拍会分段比较，同组首选可能再次发送复选。")
+			}
 			if j.Kind == jobs.Edit {
+				if j.ReviewMode == jobs.ReviewManual {
+					label(c, "本人检查 · 仅发送规划所需的预览，不调用复审模型。")
+				}
 				if j.Trials > 0 {
 					label(c, fmt.Sprintf("先试色 %d 张，确认后再逐张适配、显影与复审。", j.Trials))
 				} else {
 					label(c, "将跳过试色，直接显影和复审。")
 				}
 			}
-			row(c).Children(func() {
+			a.grant(c, j)
+			row(c).Wrap().Children(func() {
 				if u.PrimaryButton(c, "授权并开始").Clicked() {
 					if j.InFlight {
-						a.ask("上次请求结果未知，重新授权可能重复计费。", func() { a.run(j, "授权", "", 0) })
+						a.ask("上次请求结果未知，重新授权可能重复计费。", func() { a.authorize(j) })
 					} else {
-						a.run(j, "授权", "", 0)
+						a.authorize(j)
 					}
 				}
 				if u.Button(c, "拒绝").Clicked() {
@@ -311,11 +369,11 @@ func (a *Desktop) jobActions(c *u.Context, j jobs.Job) {
 			a.nav(settings)
 		}
 	}
-	if j.Kind == jobs.Edit && j.State != jobs.Running {
+	if a.page == tasks && j.Kind == jobs.Edit && !j.DeliveryOnly && j.State != jobs.Running {
 		row(c).Wrap().Children(func() {
 			for _, label := range []string{"更自然", "保留构图", "再试一版"} {
 				if u.Button(c, label).Clicked() {
-					a.propose(jobs.Edit, j.Prompt+"。"+label, j.Refs(), j.ID)
+					a.propose(jobs.Edit, label, j.Refs(), j.ID)
 				}
 			}
 		})
@@ -323,6 +381,18 @@ func (a *Desktop) jobActions(c *u.Context, j jobs.Job) {
 	if j.Kind == jobs.Select && j.State == jobs.Done {
 		choices := a.choices(j.ID)
 		refs := choices.Final(j)
+		if j.LocalOnly {
+			if u.Button(c, "交给 AI 组内比较").Clicked() {
+				scope := make([]domain.Ref, 0, len(j.Items))
+				for _, i := range j.Items {
+					r := choices.Ref(i)
+					if r.Pick != "排除" {
+						scope = append(scope, r)
+					}
+				}
+				a.propose(jobs.Select, a.prompt, scope, j.ID)
+			}
+		}
 		if choices.Requirements != "" {
 			label(c, "保留与复审要求 · "+choices.Requirements)
 		}
@@ -421,12 +491,12 @@ func (a *Desktop) jobItem(c *u.Context, j jobs.Job, k int, i jobs.Item) {
 					a.openPair([]source{{path: i.Receipt.Path, rev: i.Receipt.SHA256, name: "最终成片"}})
 					a.viewRefs = []domain.Ref{i.Ref}
 				}
-				if j.Kind == jobs.Edit && u.Button(c, "只修订此张").Clicked() {
+				if j.Kind == jobs.Edit && !j.DeliveryOnly && u.Button(c, "只修订此张").Clicked() {
 					if strings.TrimSpace(a.prompt) == "" {
 						a.notice = "在底部输入修改要求后，再点「只修订此张」"
 						a.focus = true
 					} else {
-						a.propose(jobs.Edit, j.Prompt+"。"+a.prompt, []domain.Ref{i.Ref}, j.ID)
+						a.propose(jobs.Edit, a.prompt, []domain.Ref{i.Ref}, j.ID)
 					}
 				}
 			})
@@ -516,7 +586,12 @@ func (a *Desktop) versions(j jobs.Job) []jobs.Job {
 	slices.Reverse(chain)
 	return chain
 }
-func (a *Desktop) version(j jobs.Job) int { return len(a.versions(j)) }
+func (a *Desktop) version(j jobs.Job) int {
+	if len(j.Items) > 0 && j.Items[0].VersionNumber > 0 {
+		return j.Items[0].VersionNumber
+	}
+	return len(a.versions(j))
+}
 
 func (a *Desktop) choices(id int64) jobs.Selection {
 	if a.decisions == nil {
@@ -533,11 +608,11 @@ func (a *Desktop) choices(id int64) jobs.Selection {
 	a.decisions[id] = c
 	return c
 }
-func (a *Desktop) decide(job, photo int64, action, requirements string) {
+func (a *Desktop) decide(job, photo int64, action, requirements string) bool {
 	choices, err := a.w.Jobs.Decide(job, photo, action, requirements)
 	if err != nil {
 		a.notice = err.Error()
-		return
+		return false
 	}
 	if a.decisions == nil {
 		a.decisions = map[int64]jobs.Selection{}
@@ -546,4 +621,5 @@ func (a *Desktop) decide(job, photo int64, action, requirements string) {
 	if action == "保留要求" {
 		a.prompt = ""
 	}
+	return true
 }

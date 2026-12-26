@@ -43,6 +43,9 @@ const (
 )
 
 type Desktop struct {
+	pagingState
+	studioState
+	libraryState
 	submitting bool
 	planID     int64
 
@@ -138,12 +141,14 @@ func New(ctx context.Context, w *app.Workspace) *Desktop {
 		}
 		return ""
 	}
+	a.initStudio()
 	a.resetFilters()
 	a.resetForm()
 	return a
 }
 func (a *Desktop) Start(win *mygo.Window, dir string) {
 	a.win = win
+	a.wizard = !a.prefs.Guided && len(a.prefs.Folders) == 0 && dir == ""
 	a.postUpdate = win.Update
 	a.w.Jobs.Notify = func() { a.post(func() { a.refreshJobs() }) }
 	a.reload()
@@ -196,10 +201,15 @@ func (a *Desktop) importDir(dir string) {
 			return
 		}
 	}
-	a.show(cat.Query{Directory: path})
+	a.show(cat.Query{Directory: path, RecursiveDirectory: a.recursive})
+	recursive := a.recursive
 	a.work(func() error {
 		var last time.Time
-		result, err := a.w.Library.Import(a.ctx, path, func(r cat.ImportResult) {
+		importer := a.w.Library.Import
+		if recursive {
+			importer = a.w.Library.ImportRecursive
+		}
+		result, err := importer(a.ctx, path, func(r cat.ImportResult) {
 			if time.Since(last) > 400*time.Millisecond {
 				last = time.Now()
 				a.post(func() { a.notice = fmt.Sprintf("正在索引 · 已加入 %d 张", r.Added); a.reload() })
@@ -221,6 +231,8 @@ func (a *Desktop) show(q cat.Query) {
 	a.grid.ScrollTo(0, u.Start)
 	a.pos = -1
 	a.selection.Clear()
+	a.picked = nil
+	a.enterPage = 0
 	a.only = false
 	a.details = false
 	a.scopeChoice = ""
@@ -240,14 +252,33 @@ func (a *Desktop) reload() {
 	a.generation++
 	gen := a.generation
 	q := a.query
-	q.Limit = 240
-	selected := map[int64]bool{}
+	q.Limit = pageSize
+	a.rememberSelection()
 	if a.only {
-		for k := range a.selection.All() {
-			selected[k] = true
-		}
+		q.IDs = ids(a.chosen())
+	}
+	var offscreen []int64
+	for id := range a.picked {
+		offscreen = append(offscreen, id)
 	}
 	a.work(func() error {
+		defer func() {
+			if ctx.Err() == nil {
+				a.post(func() {
+					if a.generation == gen {
+						a.queryPending = false
+					}
+				})
+			}
+		}()
+		var refreshed []cat.Photo
+		var err error
+		if len(offscreen) > 0 {
+			refreshed, err = a.w.Library.List(ctx, cat.Query{IDs: offscreen, Limit: -1})
+			if err != nil {
+				return err
+			}
+		}
 		albums, err := a.w.Library.ListAlbums(ctx)
 		if err != nil {
 			return err
@@ -276,9 +307,6 @@ func (a *Desktop) reload() {
 		if err != nil {
 			return err
 		}
-		if len(selected) > 0 {
-			photos = slices.DeleteFunc(photos, func(p cat.Photo) bool { return !selected[p.ID] })
-		}
 		a.post(func() {
 			if gen != a.generation {
 				return
@@ -294,7 +322,23 @@ func (a *Desktop) reload() {
 				oldID := a.current().ID
 				a.pos = slices.IndexFunc(photos, func(p cat.Photo) bool { return p.ID == oldID })
 			}
+			for _, p := range refreshed {
+				if old, ok := a.picked[p.ID]; ok && old.photo.Revision == p.Revision {
+					old.photo = p
+					a.picked[p.ID] = old
+				}
+			}
 			a.photos = photos
+			if a.page == viewer && a.enterPage != 0 && len(photos) > 0 {
+				a.pos = 0
+				if a.enterPage < 0 {
+					a.pos = len(photos) - 1
+				}
+				a.full = false
+				a.x, a.y = 0, 0
+				a.grid.ScrollIntoView(a.pos)
+			}
+			a.enterPage = 0
 			a.matched = matched
 			a.queryPending = false
 			if a.query.Offset >= matched && a.query.Offset > 0 {
@@ -329,13 +373,7 @@ func (a *Desktop) scope() []cat.Photo {
 	if a.selection.Len() == 0 || a.scopeChoice == "结果" {
 		return a.photos
 	}
-	var out []cat.Photo
-	for _, p := range a.photos {
-		if a.selection.Has(p.ID) {
-			out = append(out, p)
-		}
-	}
-	return out
+	return a.chosen()
 }
 func (a *Desktop) scopeLabel() string {
 	if a.page == viewer && a.current().ID != 0 {
@@ -395,6 +433,10 @@ func (a *Desktop) View(c *u.Context) {
 			a.chat = false
 		default:
 			a.selection.Clear()
+			if a.only {
+				a.only = false
+				a.reload()
+			}
 			a.details = false
 		}
 	}
@@ -403,7 +445,7 @@ func (a *Desktop) View(c *u.Context) {
 			row(c).Height(62).PaddingX(20).Gap(12).Background(panel).Children(func() {
 				u.Image(c, mark).Size(30, 30)
 				u.Text(c, "Auto Photo").Bold().FontSize(18).MarginEnd(32)
-				for _, p := range []string{gallery, studio, tasks} {
+				for _, p := range []string{gallery, studio} {
 					if quiet(c, p, a.page == p).Clicked() {
 						a.nav(p)
 					}
@@ -411,6 +453,14 @@ func (a *Desktop) View(c *u.Context) {
 				spacer(c)
 				if len(a.jobs) > 0 && a.jobs[0].State == jobs.Running {
 					label(c, a.jobs[0].Stage).TextColor(accent)
+				}
+				if a.page == gallery && !a.wizard && a.matched > len(a.photos) && !a.only {
+					if quiet(c, fmt.Sprintf("选中全部 %d 张", a.matched), false).Disabled(a.queryPending).Clicked() {
+						a.selectResults()
+					}
+				}
+				if quiet(c, tasks, a.page == tasks).Clicked() {
+					a.nav(tasks)
 				}
 				if quiet(c, "设置", a.page == settings).Clicked() {
 					a.nav(settings)
@@ -427,10 +477,16 @@ func (a *Desktop) View(c *u.Context) {
 					a.viewPhoto(c)
 				case settings:
 					a.settings(c)
-				case tasks, studio:
+				case tasks:
 					a.taskPage(c)
+				case studio:
+					a.studioPage(c)
 				default:
-					a.library(c)
+					if a.wizard {
+						a.firstUse(c)
+					} else {
+						a.library(c)
+					}
 				}
 			})
 			if a.chat && !a.immersive {
@@ -459,6 +515,9 @@ func (a *Desktop) View(c *u.Context) {
 						a.notice = ""
 					}
 				})
+			}
+			if a.page == gallery && !a.wizard && len(a.photos) > 0 && !a.chat {
+				a.creativeBar(c)
 			}
 			a.composer(c)
 		}

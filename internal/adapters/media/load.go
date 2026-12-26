@@ -48,7 +48,7 @@ func loadFile(ctx context.Context, file *os.File, path string, kind Kind, maxEdg
 			maxEdge = 256
 		}
 	}
-	raw := strings.EqualFold(filepath.Ext(path), ".arw")
+	raw := IsRAW(path)
 	meta, previews, err := inspect(ctx, file, path)
 	if err != nil && !(raw && kind == Full && errors.Is(err, ErrNoPreview)) {
 		return Result{}, err
@@ -105,11 +105,11 @@ func loadFile(ctx context.Context, file *os.File, path string, kind Kind, maxEdg
 			}
 			meta.HasICC, meta.ColorStatus, meta.ColorWarning = header.HasICC, header.ColorStatus, header.ColorWarning
 			if raw {
-				source = "ARW embedded JPEG"
+				source = strings.ToUpper(filepath.Ext(path)[1:]) + " embedded JPEG"
 				if headerErr == nil && header.Orientation != 1 {
 					orientation = header.Orientation
 				}
-				// Some Sony bodies store their embedded preview in display orientation.
+				// Some cameras store their embedded preview in display orientation.
 				if orientation >= 5 && meta.Width != meta.Height && ((config.Width > config.Height) != (meta.Width > meta.Height)) {
 					orientation = 1
 				}

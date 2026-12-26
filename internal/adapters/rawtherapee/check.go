@@ -2,6 +2,7 @@ package rawtherapee
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -15,29 +16,15 @@ import (
 )
 
 const srgbProfileSHA = "17aebbdf8a88c39b07eb881dcd824eb1cf9828914d5e74a7324d7a31045e8871"
+const rawReferenceMargin = 16
 
 func Check(path string, plan Plan, protection Protection) (Candidate, error) {
 	if err := plan.Validate(protection); err != nil {
 		return Candidate{}, err
 	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	contents, err := readCheckedJPEG(context.Background(), path)
 	if err != nil {
 		return Candidate{}, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return Candidate{}, err
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 128<<20 {
-		return Candidate{}, errors.New("invalid or unsupported JPEG file size")
-	}
-	contents, err := io.ReadAll(io.LimitReader(file, (128<<20)+1))
-	if err != nil {
-		return Candidate{}, err
-	}
-	if len(contents) > 128<<20 || !bytes.HasSuffix(contents, []byte{255, 217}) {
-		return Candidate{}, errors.New("truncated or unsupported JPEG")
 	}
 	if err := checkMarkers(contents); err != nil {
 		return Candidate{}, err
@@ -52,9 +39,9 @@ func Check(path string, plan Plan, protection Protection) (Candidate, error) {
 		width, height = plan.Crop.Width, plan.Crop.Height
 	} else if !protection.ExactDimensions {
 		// A RAW engine may include a small active area that the camera crops from its JPEGs.
-		margin = 16
+		margin = rawReferenceMargin
 	}
-	if config.Width < width || config.Height < height || config.Width-width > margin || config.Height-height > margin ||
+	if !matchesReference(config.Width, config.Height, width, height, margin) ||
 		int64(config.Width)*int64(config.Height) > 120_000_000 {
 		return Candidate{}, fmt.Errorf("unexpected oriented dimensions %d×%d (expected %d×%d +%d)", config.Width, config.Height, width, height, margin)
 	}
@@ -69,7 +56,38 @@ func Check(path string, plan Plan, protection Protection) (Candidate, error) {
 	return Candidate{Path: path, SHA256: hex.EncodeToString(digest[:]), Width: config.Width, Height: config.Height}, nil
 }
 
+func readCheckedJPEG(ctx context.Context, path string) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 128<<20 {
+		return nil, errors.New("invalid or unsupported JPEG file size")
+	}
+	contents, err := io.ReadAll(io.LimitReader(contextReader{ctx, file}, (128<<20)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(contents) > 128<<20 || !bytes.HasSuffix(contents, []byte{255, 217}) {
+		return nil, errors.New("truncated or unsupported JPEG")
+	}
+	return contents, nil
+}
+
+func matchesReference(width, height, referenceWidth, referenceHeight, margin int) bool {
+	return width >= referenceWidth && height >= referenceHeight && width-referenceWidth <= margin && height-referenceHeight <= margin
+}
+
 func checkMarkers(contents []byte) error {
+	return inspectMarkers(contents, 0x11, nil)
+}
+
+func inspectMarkers(contents []byte, lumaSampling byte, embeddedICC *bytes.Buffer) error {
 	if !bytes.HasPrefix(contents, []byte{255, 216}) {
 		return errors.New("output must be JPEG")
 	}
@@ -97,8 +115,11 @@ func checkMarkers(contents []byte) error {
 		}
 		switch marker {
 		case 0xc0, 0xc1:
-			if len(segment) != 15 || segment[0] != 8 || segment[5] != 3 || segment[7] != 0x11 || segment[10] != 0x11 || segment[13] != 0x11 {
-				return errors.New("JPEG output must have 8-bit 4:4:4 color")
+			if len(segment) != 15 || segment[0] != 8 || segment[5] != 3 || segment[7] != lumaSampling || segment[10] != 0x11 || segment[13] != 0x11 {
+				if lumaSampling == 0x11 {
+					return errors.New("JPEG output must have 8-bit 4:4:4 color")
+				}
+				return errors.New("JPEG preset output must have 8-bit 4:2:0 color")
 			}
 			samplingOK = true
 		case 0xe0:
@@ -151,6 +172,11 @@ func checkMarkers(contents []byte) error {
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != srgbProfileSHA {
 		return errors.New("JPEG does not contain the expected RawTherapee sRGB profile")
+	}
+	if embeddedICC != nil {
+		for _, chunk := range chunks {
+			embeddedICC.Write(chunk)
+		}
 	}
 	return nil
 }

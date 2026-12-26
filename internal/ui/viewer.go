@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"github.com/egoist/mygo"
 	u "github.com/egoist/mygo/ui"
-	"path/filepath"
-	"strings"
 )
 
 type source struct {
@@ -23,7 +21,7 @@ type source struct {
 
 func original(p cat.Photo) source {
 	name := "JPEG 原图"
-	if p.Format == "ARW" {
+	if p.Format != "JPEG" {
 		name = "相机内嵌预览"
 	}
 	return source{offline: !p.Available, path: p.Path, rev: p.Revision, name: name + "  ·  " + p.Name}
@@ -114,7 +112,7 @@ func (a *Desktop) trim() {
 		if p.used == a.frame {
 			continue
 		}
-		if (a.page != viewer && p.kind == media.Quick) || p.kind == media.Full || p.used+80 < a.frame || size > 48<<20 || p.bitmap == nil && p.used+2 < a.frame {
+		if (a.page != viewer && a.page != studio && p.kind == media.Quick) || p.kind == media.Full || p.used+80 < a.frame || size > 48<<20 || p.bitmap == nil && p.used+2 < a.frame {
 			size -= int64(p.width) * int64(p.height) * 4
 			p.stop()
 			delete(a.pictures, k)
@@ -146,6 +144,13 @@ func (a *Desktop) turn(d int) {
 		}
 		return
 	}
+	if a.queryPending {
+		return
+	}
+	if a.pos+d < 0 || a.pos+d >= len(a.photos) {
+		a.turnPage(a.query.Offset + d*pageSize)
+		return
+	}
 	if n := a.pos + d; n >= 0 && n < len(a.photos) {
 		a.pos = n
 		a.grid.ScrollIntoView(n)
@@ -155,7 +160,7 @@ func (a *Desktop) turn(d int) {
 	}
 }
 func (a *Desktop) toggleFull() {
-	if len(a.pair) == 0 && a.current().Format == "ARW" {
+	if len(a.pair) == 0 && a.current().Format != "JPEG" {
 		p := a.current()
 		for _, j := range a.jobs {
 			for _, item := range j.Items {
@@ -173,7 +178,7 @@ func (a *Desktop) toggleFull() {
 	}
 	pair := append([]source{}, a.pair...)
 	for k, src := range pair {
-		if strings.EqualFold(filepath.Ext(src.path), ".arw") {
+		if media.IsRAW(src.path) {
 			var found bool
 			for _, j := range a.jobs {
 				for _, i := range j.Items {
@@ -200,28 +205,36 @@ func (a *Desktop) toggleFull() {
 	a.y = 0
 }
 func (a *Desktop) viewPhoto(c *u.Context) {
-	if c.Shortcut(0, u.KeyLeft) {
-		a.turn(-1)
-	}
-	if c.Shortcut(0, u.KeyRight) {
-		a.turn(1)
-	}
-	if c.Shortcut(0, u.KeyF) {
-		a.immersive = !a.immersive
-	}
-	if c.Shortcut(0, u.KeyZ) {
-		a.toggleFull()
-	}
-	if c.Shortcut(0, u.KeySpace) && len(a.pair) == 0 {
-		p := a.current()
-		if a.selection.Has(p.ID) {
-			a.selection.Remove(p.ID)
-		} else {
-			a.selection.Add(p.ID)
+	if !a.typing && a.confirm == "" {
+		if len(a.pair) == 0 {
+			a.cullKeys(c)
 		}
-	}
-	if c.Shortcut(0, u.KeyC) && len(a.pair) == 2 {
-		a.compare = !a.compare
+		if c.Shortcut(0, u.KeyLeft) {
+			a.turn(-1)
+		}
+		if c.Shortcut(0, u.KeyRight) {
+			a.turn(1)
+		}
+		if c.Shortcut(0, u.KeyF) {
+			a.immersive = !a.immersive
+		}
+		if c.Shortcut(0, u.KeyZ) {
+			a.toggleFull()
+		}
+		if c.Shortcut(0, u.KeySpace) && !c.ShortcutRepeated() && len(a.pair) == 0 && a.current().ID != 0 {
+			p := a.current()
+			if a.selection.Has(p.ID) {
+				a.selection.Remove(p.ID)
+			} else {
+				a.selection.Add(p.ID)
+			}
+			if a.autoNext {
+				a.turn(1)
+			}
+		}
+		if c.Shortcut(0, u.KeyC) && len(a.pair) == 2 {
+			a.compare = !a.compare
+		}
 	}
 	if !a.immersive {
 		row(c).Padding(10, 16).Children(func() {
@@ -236,7 +249,11 @@ func (a *Desktop) viewPhoto(c *u.Context) {
 				a.turn(1)
 			}
 			if len(a.pair) == 0 {
-				label(c, fmt.Sprintf("%d / %d", a.pos+1, len(a.photos)))
+				label(c, fmt.Sprintf("%d / %d", a.query.Offset+a.pos+1, a.matched))
+				u.Checkbox(c, &a.autoNext, "自动前进")
+				if quiet(c, "摄影信息", a.showCamera).Clicked() {
+					a.showCamera = !a.showCamera
+				}
 			}
 			spacer(c)
 			if len(a.pair) == 2 && quiet(c, "同步对比  C", a.compare).Clicked() {
@@ -264,6 +281,9 @@ func (a *Desktop) viewPhoto(c *u.Context) {
 		pair = pair[:1]
 	}
 	u.Row(c).AlignItems(u.Stretch).Grow(1).MinHeight(0).Gap(3).Background(bg).Children(func() {
+		if a.showCamera && len(a.pair) == 0 && a.current().ID != 0 && !a.immersive {
+			u.Scroll(c).Width(236).Padding(12).Gap(10).Children(func() { a.cameraInfo(c, a.current()) })
+		}
 		for _, src := range pair {
 			u.Column(c).Grow(1).Width(0).MinWidth(0).Children(func() {
 				kind := media.Quick
@@ -336,6 +356,82 @@ func (a *Desktop) viewPhoto(c *u.Context) {
 		}
 	})
 	if !a.immersive {
-		label(c, "方向键翻片或切换版本   ·   空格选择   ·   拖动查看原尺寸   ·   Esc 返回   ·   显示器 ICC 未校准").Padding(4, 14)
+		if len(a.pair) == 0 {
+			a.cullBar(c)
+		} else {
+			label(c, "方向键翻片或切换版本   ·   空格选择   ·   拖动查看原尺寸   ·   Esc 返回   ·   显示器 ICC 未校准").Padding(4, 14)
+		}
 	}
+}
+
+// Commit each decision before moving to the next frame, preserving undo order.
+func (a *Desktop) markFrame(flag string, stars int) {
+	p := a.current()
+	if p.ID == 0 || a.queryPending {
+		return
+	}
+	var change cat.Change
+	if flag != "" {
+		if flag == p.Flag {
+			flag = ""
+		}
+		change.Flag = &flag
+		p.Flag = flag
+	} else {
+		change.Stars = &stars
+		p.Stars = stars
+	}
+	if err := a.w.Library.Organize(a.ctx, []int64{p.ID}, change); err != nil {
+		a.notice = err.Error()
+		return
+	}
+	a.photos[a.pos] = p
+	if a.autoNext {
+		a.turn(1)
+	}
+}
+func (a *Desktop) undoFrame() {
+	if err := a.w.Library.Undo(a.ctx); err != nil {
+		a.notice = err.Error()
+		return
+	}
+	a.reload()
+}
+func (a *Desktop) cullKeys(c *u.Context) {
+	if c.Shortcut(u.Ctrl, u.KeyZ) && !c.ShortcutRepeated() {
+		a.undoFrame()
+		return
+	}
+	for k, key := range []u.Key{u.Key1, u.Key2, u.Key3, u.Key4, u.Key5} {
+		if c.Shortcut(0, key) && !c.ShortcutRepeated() {
+			a.markFrame("", k+1)
+			return
+		}
+	}
+	if c.Shortcut(0, u.KeyP) && !c.ShortcutRepeated() {
+		a.markFrame("必选", 0)
+	}
+	if c.Shortcut(0, u.KeyX) && !c.ShortcutRepeated() {
+		a.markFrame("排除", 0)
+	}
+}
+func (a *Desktop) cullBar(c *u.Context) {
+	p := a.current()
+	row(c).Padding(6, 14).Children(func() {
+		for k, flag := range []string{"必选", "排除"} {
+			if quiet(c, flag+[]string{"  P", "  X"}[k], p.Flag == flag).Clicked() {
+				a.markFrame(flag, 0)
+			}
+		}
+		for n := 1; n <= 5; n++ {
+			if quiet(c, fmt.Sprint(n)+"★", n == p.Stars).Clicked() {
+				a.markFrame("", n)
+			}
+		}
+		if quiet(c, "撤销整理", false).Clicked() {
+			a.undoFrame()
+		}
+		spacer(c)
+		label(c, fmt.Sprintf("空格选择 · 已选 %d 张 · Esc 返回", a.selection.Len()))
+	})
 }

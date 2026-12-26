@@ -1,0 +1,10 @@
+=== RUN   TestReplayColor24
+    replay_test.go:77: 人物 matches=7 possible=0 unrecognized=0
+    replay_test.go:77: 动物 matches=7 possible=1 unrecognized=0
+    replay_test.go:77: 花朵 matches=3 possible=1 unrecognized=0
+    replay_test.go:77: 建筑 matches=8 possible=2 unrecognized=0
+    replay_test.go:77: 水面 matches=11 possible=1 unrecognized=0
+    replay_test.go:77: 夜景 matches=0 possible=4 unrecognized=0
+--- PASS: TestReplayColor24 (0.02s)
+PASS
+ok  	autophoto/qa/study	0.018s

@@ -62,6 +62,7 @@ func NewImage(data []byte) (Image, error) {
 }
 
 type Client struct {
+	Meter       *Meter
 	mu          sync.Mutex
 	limits      map[string]chan struct{}
 	HTTP        *http.Client
@@ -117,7 +118,7 @@ func (c *Client) acquire(ctx context.Context, conn Connection) (func(), error) {
 		return nil, ctx.Err()
 	}
 }
-func (c *Client) Complete(ctx context.Context, conn Connection, key string, req Request, emit func(Event)) (Result, error) {
+func (c *Client) Complete(ctx context.Context, conn Connection, key string, req Request, emit func(Event)) (completed Result, failure error) {
 	var zero Result
 	target, err := endpoint(conn)
 	if err != nil || conn.Model == "" {
@@ -175,6 +176,16 @@ func (c *Client) Complete(ctx context.Context, conn Connection, key string, req 
 		if err := req.BeforeSend(ctx); err != nil {
 			return zero, err
 		}
+	}
+	if m := c.Meter; m != nil {
+		if err := m.reserve(); err != nil {
+			return zero, err
+		}
+		defer func() {
+			if err := m.finish(completed.Usage, failure != nil); err != nil {
+				failure = errors.Join(failure, err)
+			}
+		}()
 	}
 	response, err := hc.Do(hreq)
 	if err != nil {

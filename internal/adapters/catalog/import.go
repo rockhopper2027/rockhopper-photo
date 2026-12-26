@@ -92,14 +92,14 @@ func sourceInfo(ctx context.Context, root *os.Root, dir, name, format string) (i
 }
 
 func photoFormat(name string) string {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".jpg", ".jpeg":
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext == ".jpg" || ext == ".jpeg" {
 		return "JPEG"
-	case ".arw":
-		return "ARW"
-	default:
-		return ""
 	}
+	if media.IsRAW(name) {
+		return strings.ToUpper(strings.TrimPrefix(ext, "."))
+	}
+	return ""
 }
 
 func folder(path string) (string, error) {

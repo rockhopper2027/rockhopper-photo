@@ -24,16 +24,19 @@ type span struct {
 	pixels         int64
 }
 type tiff struct {
-	reader         io.ReaderAt
-	order          binary.ByteOrder
-	meta           Metadata
-	capture, zone  string
-	maker          string
-	rawFrames      []rawFrame
-	badOrientation bool
-	dimensions     bool
-	previews       []span
-	seen           map[int64]bool
+	reader          io.ReaderAt
+	order           binary.ByteOrder
+	meta            Metadata
+	capture, zone   string
+	maker           string
+	rawFrames       []rawFrame
+	badOrientation  bool
+	seenOrientation bool
+	dng             bool
+	seenDNGVersion  bool
+	dimensions      bool
+	previews        []span
+	seen            map[int64]bool
 }
 
 func readTIFF(reader io.ReaderAt) (*tiff, error) {
@@ -88,7 +91,7 @@ func (t *tiff) directory(offset int64, depth int) error {
 		return err
 	}
 	var first, last, strip, stripLength int64
-	var compression, width, height, exifWidth, exifHeight int
+	var compression, photometric, width, height, exifWidth, exifHeight int
 	var frame rawFrame
 	var children []int64
 	for i := 0; i < count; i++ {
@@ -121,13 +124,23 @@ func (t *tiff) directory(offset int64, depth int) error {
 				frame.compression = compression
 			}
 		case 0x0106:
-			frame.isCFA = n == 1 && typ == 3 && integer == 32803
+			if n == 1 && typ == 3 {
+				photometric = int(integer)
+				frame.isCFA = photometric == 32803
+			}
+		case 0xc612:
+			if depth == 0 {
+				t.dng = !t.seenDNGVersion && typ == 1 && n == 4 && value[0] == 1
+				t.seenDNGVersion = true
+			}
 		case 0xc61f:
 			frame.origin, frame.badOrigin = t.rawPair(typ, n, value, frame.hasOrigin)
 			frame.hasOrigin = true
 		case 0xc620:
 			frame.crop, frame.badCrop = t.rawPair(typ, n, value, frame.hasCrop)
 			frame.hasCrop = true
+		case 0xc68d:
+			frame.activeArea = t.dngActiveArea(typ, n, value, frame.activeArea)
 		case 0x0111:
 			if n == 1 {
 				strip = integer
@@ -141,9 +154,10 @@ func (t *tiff) directory(offset int64, depth int) error {
 				if integer >= 1 && integer <= 8 {
 					t.meta.Orientation = int(integer)
 				}
-				if n != 1 || typ != 3 || integer < 1 || integer > 8 {
+				if t.seenOrientation || n != 1 || typ != 3 || integer < 1 || integer > 8 {
 					t.badOrientation = true
 				}
+				t.seenOrientation = true
 			}
 		case 0x0201:
 			first = integer
@@ -208,7 +222,7 @@ func (t *tiff) directory(offset int64, depth int) error {
 	if first > 0 && last > 0 {
 		t.previews = append(t.previews, span{offset: first, length: last})
 	}
-	if compression == 6 && strip > 0 && stripLength > 0 {
+	if (compression == 6 || (t.dng && compression == 7 && (photometric == 2 || photometric == 6))) && strip > 0 && stripLength > 0 {
 		t.previews = append(t.previews, span{offset: strip, length: stripLength})
 	}
 	for _, child := range children {
@@ -311,10 +325,18 @@ func inspect(ctx context.Context, file *os.File, path string) (Metadata, []span,
 	if err != nil {
 		return Metadata{}, nil, err
 	}
-	if strings.EqualFold(filepath.Ext(path), ".arw") {
+	if IsRAW(path) {
 		t, err := readTIFF(file)
 		if err != nil {
 			return Metadata{}, nil, err
+		}
+		if strings.EqualFold(filepath.Ext(path), ".dng") {
+			if !t.dng {
+				return Metadata{}, nil, errors.New("missing supported DNG version")
+			}
+			if reference, err := t.dngReference(); err == nil {
+				t.meta.Width, t.meta.Height = reference.width, reference.height
+			}
 		}
 		var previews []span
 		for _, candidate := range t.previews {

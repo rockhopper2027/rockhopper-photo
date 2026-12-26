@@ -1,9 +1,11 @@
 package catalog
 
 import (
+	"autophoto/internal/adapters/media"
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -29,22 +31,32 @@ func canonicalLabel(label string) string {
 func filter(q Query) (string, []any, string, error) {
 	where := []string{"p.removed=0"}
 	var args []any
+	if q.MergePairs && q.Format == "" {
+		where = append(where, `NOT (p.format='JPEG' AND EXISTS (SELECT 1 FROM catalog_photos raw WHERE raw.dir=p.dir AND raw.current=1 AND raw.removed=0 AND raw.available=1 AND raw.problem='' AND raw.format<>'JPEG' AND lower(substr(raw.name,1,length(raw.name)-length(raw.format)-1))=lower(substr(p.name,1,length(p.name)-CASE WHEN lower(substr(p.name,-5))='.jpeg' THEN 5 ELSE 4 END))))`)
+	}
 	add := func(predicate string, value any) { where = append(where, predicate); args = append(args, value) }
 	switch strings.ToUpper(q.Format) {
 	case "":
 	case "JPG", "JPEG":
 		add("p.format=?", "JPEG")
-	case "ARW":
-		add("p.format=?", "ARW")
 	default:
-		return "", nil, "", errors.New("unsupported image format")
+		if !media.IsRAW("image." + strings.ToLower(q.Format)) {
+			return "", nil, "", errors.New("unsupported image format")
+		}
+		add("p.format=?", strings.ToUpper(q.Format))
 	}
 	if q.Directory != "" {
 		dir, err := folder(q.Directory)
 		if err != nil {
 			return "", nil, "", err
 		}
-		add("p.dir=?", dir)
+		if q.RecursiveDirectory {
+			where = append(where, "(p.dir=? OR substr(p.dir,1,length(?))=?)")
+			prefix := dir + string(filepath.Separator)
+			args = append(args, dir, prefix, prefix)
+		} else {
+			add("p.dir=?", dir)
+		}
 	}
 	if q.Filename != "" {
 		add("instr(lower(p.name),lower(?))>0", q.Filename)
@@ -307,7 +319,13 @@ func (c *Catalog) Search(ctx context.Context, q Query) (SearchResult, error) {
 		order = "(scoped.outcome<>'match')," + order
 	}
 	matchFilter := ""
-	if q.MatchesOnly {
+	if q.Supplement != "" {
+		if q.MatchesOnly || (q.Supplement != Insufficient && q.Supplement != Failed && q.Supplement != Unrecognized) {
+			return result, errors.New("invalid supplemental search")
+		}
+		matchFilter = " WHERE scoped.outcome=?"
+		args = append(args, q.Supplement)
+	} else if q.MatchesOnly {
 		matchFilter = " WHERE scoped.outcome='match'"
 	}
 	query := "WITH scoped AS MATERIALIZED " + classified +

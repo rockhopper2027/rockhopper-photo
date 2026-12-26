@@ -1,0 +1,57 @@
+judge-a
+people N=3 candidate=2 baseline=1 tie=0 manual=1 corrections=0/18
+macro N=3 candidate=3 baseline=0 tie=0 manual=0 corrections=0/18
+wildlife N=3 candidate=0 baseline=0 tie=3 manual=1 corrections=0/17
+city N=3 candidate=2 baseline=0 tie=1 manual=1 corrections=0/18
+nature N=3 candidate=1 baseline=1 tie=1 manual=1 corrections=0/17
+backlight N=3 candidate=0 baseline=2 tie=1 manual=2 corrections=0/18
+lowlight N=3 candidate=1 baseline=0 tie=2 manual=3 corrections=0/17
+atmosphere N=3 candidate=2 baseline=0 tie=1 manual=1 corrections=0/17
+all N=24 candidate=11 baseline=4 tie=9 manual=10 corrections=0/140
+人物 top10=7/7 relevant=7
+动物 top10=7/7 relevant=7
+花朵 top10=3/3 relevant=3
+建筑 top10=8/8 relevant=8
+水面 top10=10/10 relevant=11
+夜景 top10=0/0 relevant=3
+judge-b
+people N=3 candidate=0 baseline=0 tie=3 manual=1 corrections=0/18
+macro N=3 candidate=0 baseline=0 tie=3 manual=0 corrections=0/18
+wildlife N=3 candidate=0 baseline=0 tie=3 manual=1 corrections=0/17
+city N=3 candidate=0 baseline=0 tie=3 manual=1 corrections=0/18
+nature N=3 candidate=1 baseline=0 tie=2 manual=1 corrections=0/17
+backlight N=3 candidate=0 baseline=0 tie=3 manual=2 corrections=0/18
+lowlight N=3 candidate=0 baseline=0 tie=3 manual=3 corrections=0/17
+atmosphere N=3 candidate=1 baseline=0 tie=2 manual=1 corrections=0/17
+all N=24 candidate=2 baseline=0 tie=22 manual=10 corrections=0/140
+人物 top10=7/7 relevant=7
+动物 top10=7/7 relevant=7
+花朵 top10=3/3 relevant=3
+建筑 top10=8/8 relevant=8
+水面 top10=10/10 relevant=11
+夜景 top10=0/0 relevant=2
+01 atmosphere 候选 持平 false [] []
+02 atmosphere 候选 候选 false [] []
+03 atmosphere 持平 持平 true [] []
+04 backlight 基准 持平 false [] []
+05 backlight 持平 持平 true [] []
+06 backlight 基准 持平 true [] []
+07 city 候选 持平 false [] []
+08 city 持平 持平 true [] []
+09 city 候选 持平 false [] []
+10 lowlight 持平 持平 true [] []
+11 lowlight 持平 持平 true [] []
+12 lowlight 候选 持平 true [] []
+13 macro 候选 持平 false [] []
+14 macro 候选 持平 false [] []
+15 macro 候选 持平 false [] []
+16 nature 候选 候选 false [] []
+17 nature 基准 持平 false [] []
+18 nature 持平 持平 true [] []
+19 people 候选 持平 false [] []
+20 people 基准 持平 true [] []
+21 people 候选 持平 false [] []
+22 wildlife 持平 持平 true [] []
+23 wildlife 持平 持平 false [] []
+24 wildlife 持平 持平 false [] []
+agreement=11/24
