@@ -1,0 +1,7 @@
+{
+ "Name":"color24",
+ "Objective":"自然且有层次，保持现场光线、真实色相和原构图。根据场景保留逆光轮廓、夜色和雾的氛围，明亮区域保留纹理，肤色、花鸟和植被颜色可信；暗调不强行拉亮，避免偏色、过饱和和假 HDR。不可裁剪、点修或生成内容。",
+ "Queries":["人物","动物","花朵","建筑","水面","夜景"],
+ "Scenes":["people","macro","wildlife","city","nature","backlight","lowlight","atmosphere"],
+ "PerScene":3
+}

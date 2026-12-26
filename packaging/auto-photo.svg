@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="background" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#32261b"/>
+      <stop offset="1" stop-color="#181511"/>
+    </linearGradient>
+    <linearGradient id="blade" x2=".82" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#ffdf93"/>
+      <stop offset=".55" stop-color="#f0ad48"/>
+      <stop offset="1" stop-color="#c37328"/>
+    </linearGradient>
+    <path id="leaf" d="M49 27L69 48 57 47 47 63 37 47C36 43 39 35 49 27Z"/>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="27" fill="url(#background)" stroke="#6b4a30" stroke-width="2"/>
+  <circle cx="64" cy="64" r="46" fill="#1e1710" stroke="#bc782e" stroke-width="2"/>
+  <g fill="url(#blade)">
+    <use href="#leaf" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#leaf"/>
+    <use href="#leaf" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#leaf" transform="rotate(60 64 64)"/>
+    <use href="#leaf" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#leaf" transform="rotate(120 64 64)"/>
+    <use href="#leaf" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#leaf" transform="rotate(180 64 64)"/>
+    <use href="#leaf" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#leaf" transform="rotate(240 64 64)"/>
+    <use href="#leaf" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#leaf" transform="rotate(300 64 64)"/>
+  </g>
+</svg>

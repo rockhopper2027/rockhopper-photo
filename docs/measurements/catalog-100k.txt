@@ -1,0 +1,11 @@
+goos: linux
+goarch: amd64
+pkg: autophoto/internal/adapters/catalog
+cpu: AMD Ryzen 7 5700G with Radeon Graphics
+BenchmarkCatalog100k/grid-16         	     100	  45888123 ns/op	        46.77 p95-ms
+BenchmarkCatalog100k/structured-16   	     100	  42618419 ns/op	        44.77 p95-ms
+BenchmarkCatalog100k/trigram-16      	     100	  81056190 ns/op	        82.99 p95-ms
+BenchmarkCatalog100k/short_narrow-16 	     100	  14197704 ns/op	        14.93 p95-ms
+BenchmarkCatalog100k/short_global-16 	     100	 201973609 ns/op	       218.2 p95-ms
+PASS
+ok  	autophoto/internal/adapters/catalog	39.380s

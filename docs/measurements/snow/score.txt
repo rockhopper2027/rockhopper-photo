@@ -1,0 +1,31 @@
+judge-a
+burst N=3 candidate=3 baseline=0 tie=0 manual=3 corrections=0/18
+portrait N=3 candidate=3 baseline=0 tie=0 manual=0 corrections=0/18
+landscape N=4 candidate=4 baseline=0 tie=0 manual=0 corrections=0/24
+night N=2 candidate=2 baseline=0 tie=0 manual=1 corrections=0/12
+all N=12 candidate=12 baseline=0 tie=0 manual=4 corrections=0/72
+雪景 top10=10/10 relevant=10
+人物 top10=6/7 relevant=6
+夜景 top10=2/2 relevant=2
+judge-b
+burst N=3 candidate=3 baseline=0 tie=0 manual=3 corrections=0/18
+portrait N=3 candidate=3 baseline=0 tie=0 manual=0 corrections=0/18
+landscape N=4 candidate=4 baseline=0 tie=0 manual=0 corrections=0/24
+night N=2 candidate=0 baseline=2 tie=0 manual=1 corrections=0/12
+all N=12 candidate=10 baseline=2 tie=0 manual=4 corrections=0/72
+雪景 top10=10/10 relevant=10
+人物 top10=6/7 relevant=6
+夜景 top10=2/2 relevant=2
+01 burst 候选 候选 true [] []
+02 burst 候选 候选 true [] []
+03 burst 候选 候选 true [] []
+04 landscape 候选 候选 false [] []
+05 landscape 候选 候选 false [] []
+06 landscape 候选 候选 false [] []
+07 landscape 候选 候选 false [] []
+08 night 候选 基准 true [] []
+09 night 候选 基准 false [] []
+10 portrait 候选 候选 false [] []
+11 portrait 候选 候选 false [] []
+12 portrait 候选 候选 false [] []
+agreement=10/12

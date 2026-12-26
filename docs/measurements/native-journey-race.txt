@@ -1,0 +1,8 @@
+=== RUN   TestNativeJourney
+=== RUN   TestNativeJourney/chat
+=== RUN   TestNativeJourney/responses
+--- PASS: TestNativeJourney (255.80s)
+    --- PASS: TestNativeJourney/chat (127.11s)
+    --- PASS: TestNativeJourney/responses (128.65s)
+PASS
+ok  	autophoto/internal/ui	256.885s

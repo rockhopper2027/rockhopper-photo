@@ -1,0 +1,8 @@
+n=12  mean chromatic=3.58%  median chromatic=2.32%  luminance range 22.5..176.3 (median 134.4)
+red=2.463%
+yellow=0.956%
+green=0.000%
+cyan=0.085%
+blue=0.026%
+magenta=0.047%
+dim_or_neutral=96.423%

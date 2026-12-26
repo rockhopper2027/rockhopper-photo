@@ -1,0 +1,1 @@
+`RTv4_sRGB.icc` and `RTv4_Rec2020.icc` are unchanged profiles from the official RawTherapee 5.13 release. Both contain the ICC copyright notice “Copyright RawTherapee 2018, CC0”. The tests insert them into synthetic, single-color JPEGs. [RawTherapee 5.13 release](https://github.com/RawTherapee/RawTherapee/releases/tag/5.13)
