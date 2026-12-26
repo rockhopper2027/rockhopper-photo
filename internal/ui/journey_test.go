@@ -42,6 +42,9 @@ func (m *studioModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			text = `[{"id":1,"group":"远景","rank":"首选","reason":"空间关系清楚"},{"id":2,"group":"远景","rank":"备选","reason":"动作完整"},{"id":3,"group":"近景","rank":"首选","reason":"前景清晰"}]`
 		case bytes.Contains(data, []byte("核对用户要求")):
 			text = `{"verdict":"pass","reason":"构图和色调符合要求"}`
+			if bytes.Contains(data, []byte("consistency_reason")) {
+				text = `{"verdict":"pass","reason":"构图和色调符合要求","consistency":"pass","consistency_reason":"反差一致"}`
+			}
 		default:
 			text = `{"intent":"保留高光与构图","exposure":0.15}`
 		}
@@ -244,6 +247,23 @@ func TestNativeJourney(t *testing.T) {
 			submit("用第二版处理另一张，导出到我选的目录。")
 			click("确认")
 			click("收起")
+			// Explicit preservation is not satisfied by a generic model pass.
+			jobState(jobs.Edit, jobs.Manual)
+			if publishCount(a.job()) != 0 {
+				t.Fatal("preservation check bypassed")
+			}
+			for k := range 2 {
+				if k > 0 {
+					tt.Key(0, u.KeyRight)
+				}
+				click("我已检查此张")
+				click("确认")
+				wait("review", func() bool { return a.job().Items[k].State == jobs.Reviewed })
+				if !a.job().CanPublish(a.job().Items[k]) {
+					click("采用此张")
+				}
+				wait("adoption", func() bool { return a.job().CanPublish(a.job().Items[k]) })
+			}
 			jobState(jobs.Edit, jobs.Ready)
 			click("导出 2 张")
 			wait("preflight", func() bool { return a.confirm != "" })

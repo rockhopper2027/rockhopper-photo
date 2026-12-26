@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,28 +22,29 @@ import (
 )
 
 const (
-	Inspect   = "识别"
-	Select    = "选片"
-	Edit      = "修图"
-	Base      = "本地基准"
-	Consent   = "等待授权"
-	Trial     = "等待试色确认"
-	Ready     = "等待导出"
-	Manual    = "待复核"
-	Paused    = "已暂停"
-	Canceled  = "已取消"
-	Done      = "已完成"
-	Partial   = "部分完成"
-	Failed    = "失败"
-	Running   = "运行中"
-	Queued    = "排队"
-	Delivered = "已交付"
-	Reviewed  = "复审通过"
-	Skip      = "跳过"
-	Vision    = "vision"
-	Planner   = "plan"
-	Reviewer  = "review"
-	Chat      = "chat"
+	Inspect     = "识别"
+	Select      = "选片"
+	LocalSelect = "本地初筛"
+	Edit        = "修图"
+	Base        = "本地基准"
+	Consent     = "等待授权"
+	Trial       = "等待试色确认"
+	Ready       = "等待导出"
+	Manual      = "待复核"
+	Paused      = "已暂停"
+	Canceled    = "已取消"
+	Done        = "已完成"
+	Partial     = "部分完成"
+	Failed      = "失败"
+	Running     = "运行中"
+	Queued      = "排队"
+	Delivered   = "已交付"
+	Reviewed    = "复审通过"
+	Skip        = "跳过"
+	Vision      = "vision"
+	Planner     = "plan"
+	Reviewer    = "review"
+	Chat        = "chat"
 )
 
 type Journal interface {
@@ -77,17 +79,27 @@ type Item struct {
 	Baseline, Output           rt.Candidate
 	Plan                       rt.Plan
 	Review, Guidance           string
+	Consistency                string `json:",omitempty"`
+	DeliveryStyle              string `json:",omitempty"`
 	Previous                   []rt.Candidate
 	Intent                     *rt.PublishIntent
 	Target                     string
 	Receipt                    rt.Receipt
 	Bytes                      int64
 	Reused                     bool
+	Scene                      int
+	FromVersion                *VersionRef `json:",omitempty"`
+	VersionNumber              int         `json:",omitempty"`
+	BaselineReused             bool        `json:",omitempty"`
+	AdoptedSHA256              string      `json:",omitempty"`
+	ConfirmedSHA256            string      `json:",omitempty"`
+	PriorVersions              []Version   `json:",omitempty"`
 }
 type Job struct {
 	Sequence                     uint64
 	EngineDigest, ProfileVersion string
 	ApprovedPlans                []rt.Plan
+	StyleVersions                []VersionRef
 
 	Request                                     string
 	PriorGrants                                 []domain.Grant
@@ -100,6 +112,16 @@ type Job struct {
 	Calls, Tokens, Trials, Attempts             int
 	UnknownUsage, InFlight, Approved, Exporting bool
 	Destination                                 string
+	WorkID                                      int64
+	ReviewMode                                  ReviewMode
+	Style, Preservation                         string
+	Representative                              *VersionRef
+	Delivery                                    rt.DeliveryOptions
+	DeliveryOnly                                bool
+	LocalOnly                                   bool
+	RevisionAuthorizationID                     int64
+	InheritedAuthorization                      bool
+	RevisionAuthorization                       *RevisionAuthorizationStatus `json:"-"`
 }
 
 func (j Job) Counts() (complete, delivered, failed int) {
@@ -137,11 +159,19 @@ func (s *Service) List(ctx context.Context) ([]Job, error) {
 		out = append(out, j)
 		return nil
 	})
+	if err == nil {
+		for k := range out {
+			s.readAuthorization(&out[k])
+		}
+	}
 	return out, err
 }
 func (s *Service) Get(id int64) (Job, error) {
 	var j Job
 	err := s.Journal.Get("jobs", id, &j)
+	if err == nil {
+		s.readAuthorization(&j)
+	}
 	return j, err
 }
 func (s *Service) save(j *Job) error {
@@ -176,20 +206,30 @@ func (s *Service) Create(ctx context.Context, kind, prompt string, refs []domain
 	return s.CreateOnce(ctx, kind, prompt, refs, parent, trials, "")
 }
 func (s *Service) CreateOnce(ctx context.Context, kind, prompt string, refs []domain.Ref, parent int64, trials int, request string) (Job, error) {
+	return s.createOnce(ctx, kind, prompt, refs, parent, trials, request, nil)
+}
+func (s *Service) createOnce(ctx context.Context, kind, prompt string, refs []domain.Ref, parent int64, trials int, request string, options *EditOptions) (Job, error) {
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
-	if request != "" {
-		jobs, err := s.List(ctx)
+	var jobs []Job
+	if request != "" || options != nil {
+		var err error
+		jobs, err = s.List(ctx)
 		if err != nil {
 			return Job{}, err
 		}
 		for _, j := range jobs {
-			if j.Request == request {
+			if request != "" && j.Request == request {
 				return j, nil
 			}
 		}
 	}
 	j := Job{ID: time.Now().UnixNano(), Request: request, Created: time.Now(), Parent: parent, Kind: kind, Prompt: strings.TrimSpace(prompt), Session: "工作区", Trials: trials, State: Consent, Grants: map[string]domain.Grant{}}
+	if options != nil {
+		if err := s.configureEdit(ctx, &j, refs, options); err != nil {
+			return j, err
+		}
+	}
 	if request != "" {
 		j.Session = "创作对话"
 	}
@@ -198,10 +238,18 @@ func (s *Service) CreateOnce(ctx context.Context, kind, prompt string, refs []do
 	}
 	var roles []string
 	switch kind {
+	case LocalSelect:
+		j.Kind = Select
+		j.State = Queued
+		j.LocalOnly = true
+		j.Session = LocalSelect
 	case Inspect, Select:
 		roles = []string{Vision}
 	case Edit:
-		roles = []string{Planner, Reviewer}
+		roles = []string{Planner}
+		if j.ReviewMode != ReviewManual {
+			roles = append(roles, Reviewer)
+		}
 	case Base:
 		j.State = Queued
 	default:
@@ -215,12 +263,14 @@ func (s *Service) CreateOnce(ctx context.Context, kind, prompt string, refs []do
 		if !c.Capabilities.Vision {
 			return j, fmt.Errorf("请在设置测试 %s 的视觉能力", c.Name)
 		}
-		j.Grants[role] = recipient(c, role, kind)
+		j.Grants[role] = j.recipient(c, role)
 	}
 	seen := map[int64]bool{}
 	previous := map[int64]Item{}
+	var old Job
 	if parent != 0 {
-		old, err := s.Get(parent)
+		var err error
+		old, err = s.Get(parent)
 		if err != nil {
 			return j, err
 		}
@@ -228,6 +278,23 @@ func (s *Service) CreateOnce(ctx context.Context, kind, prompt string, refs []do
 			j.Prompt = old.Prompt + "。本次修订：" + j.Prompt
 			if len(j.Prompt) > 8192 {
 				return j, errors.New("修订要求过长，请精简后新建版本")
+			}
+		}
+		if options != nil && old.DeliveryOnly {
+			return j, errors.New("请从具体成片版本创建修订")
+		}
+		if options != nil && old.Kind == Edit {
+			j.WorkID = s.inheritedWorkID(old)
+			if j.Preservation == "" {
+				j.Preservation = old.Preservation
+			} else if old.Preservation != "" && old.Preservation != j.Preservation {
+				j.Preservation = old.Preservation + "；" + j.Preservation
+				if len(j.Preservation) > 2048 {
+					return j, errors.New("请缩短保留要求")
+				}
+			}
+			if j.Style == "" {
+				j.Style = old.Style
 			}
 		}
 		for _, i := range old.Items {
@@ -243,8 +310,18 @@ func (s *Service) CreateOnce(ctx context.Context, kind, prompt string, refs []do
 		if old, ok := previous[r.ID]; ok && old.Revision == r.Revision {
 			r.Protect = r.Protect || old.Protect
 		}
-		r.Protect = r.Protect || domain.Protected(prompt)
+		r.Protect = r.Protect || domain.Protected(j.Prompt) || domain.Protected(j.Preservation)
 		i := Item{Ref: r, State: Queued}
+		if options != nil {
+			i.VersionNumber = nextVersionNumber(jobs, r)
+			if options.FromVersion != nil {
+				ref := *options.FromVersion
+				i.FromVersion = &ref
+			} else if prior, ok := previous[r.ID]; ok && prior.Revision == r.Revision && prior.Output.SHA256 != "" && prior.Plan.Intent != "" {
+				ref := old.version(prior).Ref
+				i.FromVersion = &ref
+			}
+		}
 		if kind == Edit && r.Pick == "排除" {
 			i.State = Skip
 		} else if kind == Inspect {
@@ -269,6 +346,9 @@ func (s *Service) CreateOnce(ctx context.Context, kind, prompt string, refs []do
 		return j, errors.New("试色限 1–3 张或明确跳过")
 	}
 	j.Trials = min(j.Trials, available)
+	if options != nil {
+		s.offerRevisionAuthorization(&j, old)
+	}
 	return j, s.save(&j)
 }
 func (s *Service) Recover(ctx context.Context) error {
@@ -326,7 +406,7 @@ func (s *Service) Stop(id int64, action string) error {
 	if err != nil {
 		return err
 	}
-	if j.State == Done || j.State == Canceled {
+	if (j.State == Done || j.State == Canceled) && (action != "撤销授权" || j.RevisionAuthorizationID == 0) {
 		return errors.New("任务已结束")
 	}
 	switch action {
@@ -338,8 +418,22 @@ func (s *Service) Stop(id int64, action string) error {
 	case "取消":
 		j.State = Canceled
 	case "撤销授权":
+		if j.RevisionAuthorizationID != 0 {
+			if err := s.revokeRevisionAuthorization(j.RevisionAuthorizationID); err != nil {
+				return err
+			}
+			if j.State == Done || j.State == Canceled {
+				return nil
+			}
+			j, err = s.Get(id)
+			if err != nil {
+				return err
+			}
+		}
 		j.State = Consent
 		j.Exporting = false
+		j.InheritedAuthorization = false
+		j.RevisionAuthorizationID = 0
 		for role, g := range j.Grants {
 			g.Revoked = time.Now()
 			j.Grants[role] = g
@@ -364,7 +458,7 @@ func (s *Service) checkpoint(ctx context.Context, j *Job) error {
 	}
 	return s.save(j)
 }
-func (s *Service) claim(ctx context.Context, id int64, expected uint64, action, target string, index int) (context.Context, *Job, func(), error) {
+func (s *Service) claim(ctx context.Context, id int64, expected uint64, action, target string, index int, authorization *RevisionAuthorization) (context.Context, *Job, func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active == nil {
@@ -383,24 +477,52 @@ func (s *Service) claim(ctx context.Context, id int64, expected uint64, action, 
 	if expected != j.Sequence {
 		return fail(invalid)
 	}
+	if action == "采用此版并复审" {
+		if j.State == Trial {
+			action = "采用"
+		} else {
+			action = "采用版本"
+		}
+	}
+	if j.explicitEdits() && (action == "接受复核" || action == "采用版本") {
+		return nil, nil, nil, s.acceptVersion(ctx, &j, action, index)
+	}
 	switch action {
 	case "授权":
 		if j.State != Consent {
 			return fail(invalid)
 		}
 		for role, g := range j.Grants {
+			if !g.Approved.IsZero() {
+				j.PriorGrants = append(j.PriorGrants, g)
+			}
 			g.Approved = time.Now()
 			g.Revoked = time.Time{}
 			j.Grants[role] = g
+		}
+		j.InheritedAuthorization = false
+		j.RevisionAuthorizationID = 0
+		if authorization != nil {
+			if err := s.createRevisionAuthorization(&j, *authorization); err != nil {
+				return fail(err)
+			}
 		}
 	case "采用":
 		if j.State != Trial || j.Approved {
 			return fail(invalid)
 		}
-		for _, i := range j.Items {
+		for k := range j.Items {
+			i := &j.Items[k]
 			if i.State == Trial {
 				if i.Output.SHA256 == "" || i.Plan.Intent == "" {
 					return fail(invalid)
+				}
+				if j.explicitEdits() {
+					if err := checkVersion(j.version(*i)); err != nil {
+						return fail(err)
+					}
+					i.AdoptedSHA256 = i.Output.SHA256
+					j.StyleVersions = append(j.StyleVersions, j.version(*i).Ref)
 				}
 				j.ApprovedPlans = append(j.ApprovedPlans, i.Plan)
 			}
@@ -422,6 +544,9 @@ func (s *Service) claim(ctx context.Context, id int64, expected uint64, action, 
 		if j.Destination != "" && j.Destination != target {
 			return fail(errors.New("原交付目录已锁定"))
 		}
+		if j.explicitEdits() && !slices.ContainsFunc(j.Items, j.CanPublish) {
+			return fail(errors.New("请先复核并采用待交付版本"))
+		}
 		j.Destination = target
 		j.Exporting = true
 	case "继续":
@@ -431,7 +556,7 @@ func (s *Service) claim(ctx context.Context, id int64, expected uint64, action, 
 		for k, i := range j.Items {
 			if i.State == Failed {
 				j.Items[k].State = Queued
-				if i.Review != "" && i.Output.SHA256 != "" && i.Target != "" {
+				if j.DeliveryOnly || i.Review != "" && i.Output.SHA256 != "" && i.Target != "" {
 					j.Items[k].State = Reviewed
 				}
 				j.Items[k].Reason = ""
@@ -439,6 +564,23 @@ func (s *Service) claim(ctx context.Context, id int64, expected uint64, action, 
 		}
 	default:
 		return fail(invalid)
+	}
+	if j.InheritedAuthorization && !j.Exporting && (action == "继续" || action == "采用") {
+		if err := s.consumeRevisionAuthorization(ctx, &j); err != nil {
+			if errors.Is(err, errRevisionAuthorization) {
+				// Preserve checkpoints, but do not persist decisions made by a failed claim.
+				j, err = s.Get(id)
+				if err != nil {
+					return fail(err)
+				}
+				resetAuthorization(&j, errRevisionAuthorization.Error())
+				if err := s.save(&j); err != nil {
+					return fail(err)
+				}
+				return fail(errRevisionAuthorization)
+			}
+			return fail(err)
+		}
 	}
 	j.Attempts++
 	j.State = Running
@@ -465,11 +607,20 @@ func (s *Service) Run(parent context.Context, id int64, action, target string, i
 // RunShown checks the precise revision the user saw. A confirmation waiting
 // on a dialog cannot authorize a rebound recipient or a changed export list.
 func (s *Service) RunShown(parent context.Context, shown Job, action, target string, index int) error {
-	ctx, j, release, err := s.claim(parent, shown.ID, shown.Sequence, action, target, index)
-	if err != nil {
+	return s.runShown(parent, shown, action, target, index, nil)
+}
+
+func (s *Service) runShown(parent context.Context, shown Job, action, target string, index int, authorization *RevisionAuthorization) error {
+	ctx, j, release, err := s.claim(parent, shown.ID, shown.Sequence, action, target, index, authorization)
+	if j == nil {
 		return err
 	}
-	defer release()
+	defer func() {
+		if ctx.Err() != nil {
+			s.pauseCanceledRun(j.ID)
+		}
+		release()
+	}()
 	select {
 	case s.lane <- struct{}{}:
 		defer func() { <-s.lane }()
@@ -482,6 +633,9 @@ func (s *Service) RunShown(parent context.Context, shown Job, action, target str
 		}
 		j.State = Paused
 		j.Reason = err.Error()
+		if errors.Is(err, errRevisionAuthorization) {
+			resetAuthorization(j, err.Error())
+		}
 		if j.InFlight {
 			j.Reason += " · 结果未知，重试可能重复计费"
 		}
@@ -491,6 +645,22 @@ func (s *Service) RunShown(parent context.Context, shown Job, action, target str
 	}
 	return err
 }
+
+func (s *Service) pauseCanceledRun(id int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.Get(id)
+	if err != nil || j.State != Running {
+		return
+	}
+	j.State = Paused
+	j.Reason = "任务中断，继续将复用已验证步骤"
+	if j.InFlight {
+		j.Reason += "。上次请求结果未知，重试可能重复计费"
+	}
+	_ = s.save(&j)
+}
+
 func (s *Service) process(ctx context.Context, j *Job) error {
 	var engine rt.Engine
 	needsRender := false
@@ -506,12 +676,15 @@ func (s *Service) process(ctx context.Context, j *Job) error {
 		if err != nil {
 			return fmt.Errorf("请在设置中安装或选择显影器：%w", err)
 		}
-		if j.EngineVersion != "" && (engine.Version != j.EngineVersion || j.EngineDigest != engine.BinarySHA256 || j.ProfileVersion != rt.ProfileVersion) {
+		if j.EngineVersion != "" && (engine.Version != j.EngineVersion || j.EngineDigest != engine.BinarySHA256 ||
+			j.ProfileVersion != rt.ProfileVersion && j.ProfileVersion != rt.LegacyProfileVersion) {
 			return errors.New("显影器版本已变化，请恢复原版本或新建修订")
 		}
 		j.EngineVersion = engine.Version
 		j.EngineDigest = engine.BinarySHA256
-		j.ProfileVersion = rt.ProfileVersion
+		if j.ProfileVersion == "" {
+			j.ProfileVersion = rt.ProfileVersion
+		}
 	}
 	trial := j.Kind == Edit && !j.Approved && j.Trials > 0
 	left := j.Trials
@@ -521,6 +694,9 @@ func (s *Service) process(ctx context.Context, j *Job) error {
 	for k := range j.Items {
 		i := &j.Items[k]
 		if i.State == Skip || i.State == Delivered || i.State == Done || i.State == Manual || i.State == Failed {
+			continue
+		}
+		if j.Exporting && j.explicitEdits() && !j.CanPublish(*i) {
 			continue
 		}
 		if trial {
@@ -558,7 +734,7 @@ func (s *Service) process(ctx context.Context, j *Job) error {
 			if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
 				return errors.New("磁盘空间不足，请清理缓存或释放空间后继续")
 			}
-			if j.InFlight || errors.Is(err, errPause) || ctx.Err() != nil {
+			if j.InFlight || errors.Is(err, errPause) || errors.Is(err, errRevisionAuthorization) || ctx.Err() != nil {
 				return err
 			}
 			i.State = Failed
@@ -609,10 +785,19 @@ func (s *Service) commitReceipt(ctx context.Context, i *Item, r rt.Receipt) erro
 	return nil
 }
 func (j Job) Filename(i Item, p cat.Photo) string {
+	if j.explicitEdits() {
+		name, err := rt.DeliveryName(p.Name, j.deliveryStyle(i), max(1, i.VersionNumber))
+		if err == nil {
+			return name
+		}
+	}
 	return fmt.Sprintf("%s-%d-v%d.jpg", strings.TrimSuffix(p.Name, filepath.Ext(p.Name)), p.ID, j.ID)
 }
 func (s *Service) publish(ctx context.Context, j *Job, i *Item, p cat.Photo) error {
 	j.Stage = "回读交付"
+	if j.explicitEdits() {
+		return s.publishAdopted(ctx, j, i, p)
+	}
 	if err := checkCandidate(i.Output); err != nil {
 		return err
 	}
@@ -662,7 +847,7 @@ func (s *Service) Rebind(ctx context.Context, id int64) error {
 		if !c.Capabilities.Vision {
 			return errors.New("请先验证新连接的视觉能力")
 		}
-		next[role] = recipient(c, role, previous.Kind)
+		next[role] = previous.recipient(c, role)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -670,7 +855,7 @@ func (s *Service) Rebind(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	if s.active[id] != nil || j.State != Paused && j.State != Consent || len(next) == 0 {
+	if j.Sequence != previous.Sequence || s.active[id] != nil || j.State != Paused && j.State != Consent || len(next) == 0 {
 		return errors.New("请先暂停待授权任务")
 	}
 	for _, g := range j.Grants {
@@ -682,6 +867,8 @@ func (s *Service) Rebind(ctx context.Context, id int64) error {
 	j.Grants = next
 	j.State = Consent
 	j.Exporting = false
+	j.InheritedAuthorization = false
+	j.RevisionAuthorizationID = 0
 	j.Reason = "已更新接收方，请重新核对授权"
 	if j.InFlight {
 		j.Reason += "，上次请求结果未知，重试可能重复计费"

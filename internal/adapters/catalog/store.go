@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS catalog_tags (
  PRIMARY KEY (photo,label,source)
 );
 CREATE INDEX IF NOT EXISTS catalog_label ON catalog_tags(label,photo);
+CREATE TABLE IF NOT EXISTS catalog_smart_albums (id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS catalog_albums (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS catalog_album_items (album INTEGER NOT NULL, photo INTEGER NOT NULL, PRIMARY KEY (album,photo));
 CREATE TABLE IF NOT EXISTS catalog_undo (id INTEGER PRIMARY KEY CHECK (id=1), snapshot TEXT NOT NULL);

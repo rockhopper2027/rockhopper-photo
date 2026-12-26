@@ -66,8 +66,8 @@ func installPackage(ctx context.Context, managedRoot string, smokeTest RenderReq
 	if err := smokeTest.Plan.Validate(smokeTest.Protection); err != nil {
 		return Engine{}, err
 	}
-	if !validSHA(smokeTest.SourceSHA256) || !strings.EqualFold(filepath.Ext(smokeTest.Source), ".arw") {
-		return Engine{}, errors.New("installation requires a local ARW for the smoke test")
+	if !validSHA(smokeTest.SourceSHA256) || !supportedSource(smokeTest.Source) {
+		return Engine{}, errors.New("installation requires a local ARW, DNG, or JPEG for the smoke test")
 	}
 	existing, err := hashContext(ctx, smokeTest.Source)
 	if err != nil {

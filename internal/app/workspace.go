@@ -33,6 +33,8 @@ type State interface {
 	Clear(string) error
 }
 type Preferences struct {
+	Profile             StyleProfile
+	Guided              bool
 	Folders             []string
 	Engine, Destination string
 	CacheMB             int64
@@ -53,6 +55,7 @@ type Workspace struct {
 
 func (w *Workspace) Init(ctx context.Context) error {
 	w.prefs.CacheMB = 512
+	w.prefs.Profile = StyleProfile{Style: Styles[0], Strength: Strengths[1], Delivery: DeliveryPresets[0]}
 	if err := w.DB.Get("preferences", 1, &w.prefs); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -62,6 +65,10 @@ func (w *Workspace) Init(ctx context.Context) error {
 		return err
 	}
 	w.Client = api.NewClient()
+	w.Client.Meter, err = api.OpenMeter(w.DB)
+	if err != nil {
+		return err
+	}
 	w.Secure = api.SystemStore{}
 	if err = w.Models.Init(ctx); err != nil {
 		return err
@@ -163,6 +170,14 @@ func (w *Workspace) TestAndSave(ctx context.Context, c api.Connection, key strin
 	if err = w.Models.Save(ctx, c); err != nil {
 		return "", err
 	}
+	if roles == nil {
+		if caps.Tools {
+			roles = append(roles, jobs.Chat)
+		}
+		if caps.Vision {
+			roles = append(roles, jobs.Vision, jobs.Planner, jobs.Reviewer)
+		}
+	}
 	for _, role := range roles {
 		if err = w.Models.SetRole(ctx, role, c.ID, c.Version); err != nil {
 			return "", err
@@ -172,7 +187,7 @@ func (w *Workspace) TestAndSave(ctx context.Context, c api.Connection, key strin
 		_ = w.Session.Delete(ctx, old.KeyRef)
 		_ = w.Secure.Delete(ctx, old.KeyRef)
 	}
-	msg := "鉴权和文字通过 · " + storage
+	msg := "鉴权和文字通过 · " + storage + fmt.Sprintf(" · 已分配 %d 个角色", len(roles))
 	for _, k := range []string{"vision", "tools", "streaming"} {
 		if e := issues[k]; e != nil {
 			msg += " · " + k + " 未通过 " + e.Error()
@@ -241,7 +256,7 @@ func (w *Workspace) Preflight(ctx context.Context, j jobs.Job, dir string) (stri
 	var required int64
 	count, conflicts := 0, 0
 	for _, i := range j.Items {
-		if i.State != jobs.Reviewed {
+		if !j.CanPublish(i) {
 			continue
 		}
 		p, err := w.Library.Get(ctx, i.ID)
@@ -255,7 +270,7 @@ func (w *Workspace) Preflight(ctx context.Context, j jobs.Job, dir string) (stri
 		count++
 	}
 	summary := fmt.Sprintf("交付 %d 张 · 需 %.1f MB · 可用 %.1f MB · 重名 %d\n%s", count, float64(required)/1e6, float64(free)/1e6, conflicts, dir)
-	if conflicts > 0 || count == 0 || required > free {
+	if (conflicts > 0 && j.ReviewMode == "") || count == 0 || required > free {
 		return "", errors.New(summary + "\n请检查空间、名单或选择其他目录")
 	}
 	return summary, nil

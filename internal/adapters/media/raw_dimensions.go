@@ -25,10 +25,34 @@ func (g geometry) valid() bool {
 
 type rawFrame struct {
 	storage, crop, origin geometry
+	activeArea            activeArea
 	compression           int
 	isCFA                 bool
 	hasCrop, badCrop      bool
 	hasOrigin, badOrigin  bool
+}
+
+// SourceDimensions returns the upright reference for development of RAW or
+// JPEG. JPEG dimensions come from its own image header and EXIF orientation.
+func SourceDimensions(ctx context.Context, path string) (width, height int, err error) {
+	if IsRAW(path) {
+		return RAWDimensions(ctx, path)
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg":
+		metadata, err := Inspect(ctx, path)
+		if err != nil {
+			return 0, 0, err
+		}
+		frame := geometry{metadata.Width, metadata.Height}
+		if !frame.valid() {
+			return 0, 0, errors.New("unsupported JPEG dimensions")
+		}
+		width, height := frame.oriented(metadata.Orientation)
+		return width, height, nil
+	default:
+		return 0, 0, errors.New("unsupported image format")
+	}
 }
 
 // RAWDimensions returns the upright active-frame reference used to check RAW
@@ -38,8 +62,8 @@ func RAWDimensions(ctx context.Context, path string) (width, height int, err err
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	if !strings.EqualFold(filepath.Ext(path), ".arw") {
-		return 0, 0, fmt.Errorf("%w：需要 Sony ARW", ErrRAWDimensionsUnavailable)
+	if !IsRAW(path) {
+		return 0, 0, fmt.Errorf("%w：需要 ARW 或 DNG", ErrRAWDimensionsUnavailable)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -60,17 +84,25 @@ func RAWDimensions(ctx context.Context, path string) (width, height int, err err
 	if err != nil {
 		return 0, 0, fmt.Errorf("%w：%v", ErrRAWDimensionsUnavailable, err)
 	}
-	reference, err := source.rawReference()
+	reference, err := source.rawReference(path)
 	if err != nil {
 		return 0, 0, err
 	}
-	if source.meta.Orientation >= 5 && source.meta.Orientation <= 8 {
-		return reference.height, reference.width, nil
-	}
-	return reference.width, reference.height, nil
+	width, height = reference.oriented(source.meta.Orientation)
+	return width, height, nil
 }
 
-func (t *tiff) rawReference() (geometry, error) {
+func (g geometry) oriented(orientation int) (int, int) {
+	if orientation >= 5 && orientation <= 8 {
+		return g.height, g.width
+	}
+	return g.width, g.height
+}
+
+func (t *tiff) rawReference(path string) (geometry, error) {
+	if strings.EqualFold(filepath.Ext(path), ".dng") {
+		return t.dngReference()
+	}
 	if !strings.EqualFold(t.maker, "SONY") || t.badOrientation || len(t.rawFrames) != 1 {
 		return geometry{}, ErrRAWDimensionsUnavailable
 	}

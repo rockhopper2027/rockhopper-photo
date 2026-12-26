@@ -30,7 +30,7 @@ type Proposal struct {
 var actions = []string{"inspect_photos", "classify_photos", "select_photos", "create_edit_plan", "render_preview", "render_photos", "review_photos", "export_photos", "add_tags", "create_album"}
 
 func tools() []api.Tool {
-	out := []api.Tool{{Name: "search_photos", Description: "在当前名单找图。terms 必须是独立短词，明确无人物用无人。日期使用 YYYY-MM-DD，截止不含当天。", Parameters: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"terms":{"type":"array","items":{"type":"string"}},"stars":{"type":"integer","minimum":0,"maximum":5},"orientation":{"type":"string","enum":["landscape","portrait","square"]},"format":{"type":"string","enum":["ARW","JPEG"]},"exported":{"type":"boolean"},"since":{"type":"string"},"until":{"type":"string"}}}`)}, {Name: "get_job_status", Description: "查询本地任务进度", Parameters: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}}
+	out := []api.Tool{{Name: "search_photos", Description: "在当前名单找图。terms 必须是独立短词，明确无人物用无人。日期使用 YYYY-MM-DD，截止不含当天。", Parameters: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"terms":{"type":"array","items":{"type":"string"}},"stars":{"type":"integer","minimum":0,"maximum":5},"orientation":{"type":"string","enum":["landscape","portrait","square"]},"format":{"type":"string","enum":["ARW","DNG","JPEG"]},"exported":{"type":"boolean"},"since":{"type":"string"},"until":{"type":"string"}}}`)}, {Name: "get_job_status", Description: "查询本地任务进度", Parameters: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}}
 	for _, n := range actions {
 		out = append(out, api.Tool{Name: n, Description: "仅提出待用户确认的下一阶段。instruction 写用户的摄影要求，标签或者相册名，不含路径。", Parameters: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["instruction"],"properties":{"instruction":{"type":"string"}}}`)})
 	}
@@ -66,7 +66,7 @@ func parse(t api.ToolCall) (Proposal, error) {
 		if _, ok := fields["instruction"]; ok || len(fields) == 0 || len(p.Terms) > 8 || p.Stars < 0 || p.Stars > 5 {
 			return p, invalid
 		}
-		if p.Format != "" && p.Format != "ARW" && p.Format != "JPEG" {
+		if p.Format != "" && p.Format != "ARW" && p.Format != "DNG" && p.Format != "JPEG" {
 			return p, invalid
 		}
 		if p.Orientation != "" && p.Orientation != "portrait" && p.Orientation != "landscape" && p.Orientation != "square" {

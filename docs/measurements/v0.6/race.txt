@@ -1,0 +1,14 @@
+?   	autophoto/cmd/autophoto	[no test files]
+ok  	autophoto/internal/adapters/catalog	1.537s
+ok  	autophoto/internal/adapters/media	1.079s
+ok  	autophoto/internal/adapters/modelapi	1.076s
+ok  	autophoto/internal/adapters/rawtherapee	1.234s
+?   	autophoto/internal/adapters/sqlite	[no test files]
+ok  	autophoto/internal/app	5.516s
+ok  	autophoto/internal/app/agent	1.047s
+ok  	autophoto/internal/app/jobs	2.545s
+?   	autophoto/internal/domain	[no test files]
+ok  	autophoto/internal/ui	3.288s
+ok  	autophoto/qa/blind	1.010s
+?   	autophoto/qa/fixtures	[no test files]
+ok  	autophoto/qa/study	1.038s

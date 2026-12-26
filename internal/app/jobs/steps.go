@@ -3,6 +3,8 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	cat "autophoto/internal/adapters/catalog"
@@ -20,6 +23,8 @@ import (
 )
 
 var errPause = errors.New("暂停")
+
+const previewEdge = 1280
 
 func strict(b []byte, dst any) error {
 	d := json.NewDecoder(bytes.NewReader(b))
@@ -33,7 +38,11 @@ func strict(b []byte, dst any) error {
 // Every attachment refers to a frozen item and its verified product, never to
 // a path chosen by a model. Even retries recheck the on-disk source identity.
 func (s *Service) ask(ctx context.Context, j *Job, role, prompt string, items ...Item) ([]byte, error) {
+	if err := s.checkRevisionAuthorization(j); err != nil {
+		return nil, err
+	}
 	var imgs []api.Image
+	var references []Version
 	for _, i := range items {
 		var files []rt.Candidate
 		switch role {
@@ -41,8 +50,26 @@ func (s *Service) ask(ctx context.Context, j *Job, role, prompt string, items ..
 			files = []rt.Candidate{{}}
 		case Planner:
 			files = []rt.Candidate{i.Baseline}
+			if i.FromVersion != nil {
+				v, err := s.version(*i.FromVersion)
+				if err != nil {
+					return nil, err
+				}
+				if v.Revision != i.Revision || v.Ref.PhotoID != i.ID {
+					return nil, errors.New("修订所选版本不属于当前原片")
+				}
+				files = append(files, v.Output)
+			}
 		case Reviewer:
 			files = []rt.Candidate{i.Baseline, i.Output}
+			v, err := s.groupReference(j, i)
+			if err != nil {
+				return nil, err
+			}
+			if v != nil {
+				files = append(files, v.Output)
+				references = append(references, *v)
+			}
 		default:
 			return nil, errors.New("未知图像用途")
 		}
@@ -50,15 +77,9 @@ func (s *Service) ask(ctx context.Context, j *Job, role, prompt string, items ..
 			var b []byte
 			var err error
 			if role == Vision {
-				b, err = s.Library.VerifiedUploadJPEG(ctx, i.ID, i.Revision, 1280)
+				b, err = s.Library.VerifiedUploadJPEG(ctx, i.ID, i.Revision, previewEdge)
 			} else {
-				if err = checkCandidate(file); err != nil {
-					return nil, err
-				}
-				b, err = media.UploadJPEG(ctx, file.Path, 1280)
-				if err == nil {
-					err = checkCandidate(file)
-				}
+				b, err = uploadCandidate(ctx, file)
 			}
 			if err != nil {
 				return nil, err
@@ -76,18 +97,32 @@ func (s *Service) ask(ctx context.Context, j *Job, role, prompt string, items ..
 		if err != nil {
 			return nil, fmt.Errorf("%w：%v", errPause, err)
 		}
-		if !j.Grants[role].Allows(recipient(conn, role, j.Kind)) || !conn.Capabilities.Vision {
+		if !j.Grants[role].Allows(j.recipient(conn, role)) || !conn.Capabilities.Vision {
+			if j.InheritedAuthorization {
+				return nil, errRevisionAuthorization
+			}
 			return nil, fmt.Errorf("%w：角色连接或用途已变，请新建任务并重新授权", errPause)
 		}
-		for _, i := range items {
-			if _, err = s.Library.Verify(ctx, i.ID, i.Revision); err != nil {
-				return nil, fmt.Errorf("%w：原片已变化", errPause)
-			}
-		}
 		req.BeforeSend = func(current context.Context) error {
-			fresh, _, e := s.Resolve(current, role)
-			if e != nil || !j.Grants[role].Allows(recipient(fresh, role, j.Kind)) || !fresh.Capabilities.Vision {
+			for _, i := range items {
+				if _, err := s.Library.Verify(current, i.ID, i.Revision); err != nil {
+					return fmt.Errorf("%w：原片已变化", errPause)
+				}
+			}
+			for _, v := range references {
+				if _, err := s.Library.Verify(current, v.Ref.PhotoID, v.Revision); err != nil {
+					return fmt.Errorf("%w：代表图原片已变化", errPause)
+				}
+			}
+			fresh, freshKey, e := s.Resolve(current, role)
+			if e != nil || freshKey != key || !j.Grants[role].Allows(j.recipient(fresh, role)) || !fresh.Capabilities.Vision {
+				if j.InheritedAuthorization {
+					return errRevisionAuthorization
+				}
 				return fmt.Errorf("%w：授权接收方已经变化，本次未发送", errPause)
+			}
+			if err := s.checkRevisionAuthorization(j); err != nil {
+				return err
 			}
 			return current.Err()
 		}
@@ -98,9 +133,12 @@ func (s *Service) ask(ctx context.Context, j *Job, role, prompt string, items ..
 		}
 		res, err := s.Client.Complete(ctx, conn, key, req, nil)
 		if err != nil {
-			if errors.Is(err, errPause) {
+			if errors.Is(err, errPause) || errors.Is(err, api.ErrBudget) || errors.Is(err, errRevisionAuthorization) {
 				j.Calls--
 				j.InFlight = false
+				if errors.Is(err, api.ErrBudget) {
+					return nil, fmt.Errorf("%w：%w", errPause, err)
+				}
 				return nil, err
 			}
 			j.UnknownUsage = true
@@ -200,71 +238,72 @@ func (s *Service) inspect(ctx context.Context, j *Job, i *Item) error {
 	}
 	return s.indexRecognition(ctx, i)
 }
-func (s *Service) selectGroup(ctx context.Context, j *Job) error {
-	for start := 0; start < len(j.Items); start += 12 {
-		group := j.Items[start:min(start+12, len(j.Items))]
-		if group[0].State == Done {
-			continue
-		}
-		j.Stage = fmt.Sprintf("组内比较 · %d–%d", start+1, start+len(group))
-		b, err := s.ask(ctx, j, Vision, fmt.Sprintf(`将 %d 张照片按叙事和相似帧分组，按附图顺序每张返回一个对象，使用从 1 开始的 id。rank 只能是首选、备选、待复核、未推荐。可无首选，不凑数。说明清晰度、表情、动作、构图和叙事差异，区分虚化与失焦，看不清时提示放大。格式 [{"id":1,"group":"远景","rank":"备选","reason":"理由"}]。用户要求：%s`, len(group), j.Prompt), group...)
-		if err != nil {
-			return err
-		}
-		var data []struct {
-			ID                  int
-			Group, Rank, Reason string
-		}
-		if strict(b, &data) != nil || len(data) != len(group) {
-			return errors.New("选片结果与名单不符")
-		}
-		for k, v := range data {
-			if v.ID != k+1 || v.Group == "" || v.Reason == "" || (v.Rank != "首选" && v.Rank != "备选" && v.Rank != "待复核" && v.Rank != "未推荐") {
-				return errors.New("选片分组或顺序无效")
-			}
-		}
-		for k, v := range data {
-			group[k].State = Done
-			group[k].Rank = v.Rank
-			group[k].Group = v.Group
-			group[k].Reason = v.Reason
-		}
-		if err = s.checkpoint(ctx, j); err != nil {
-			return err
-		}
-	}
-	j.State = Done
-	j.Stage = ""
-	return nil
-}
 func checkCandidate(c rt.Candidate) error {
 	if sum, err := rt.Hash(c.Path); err != nil || sum != c.SHA256 {
 		return errors.New("工作文件已损坏或缺失，请重新创建版本")
 	}
 	return nil
 }
-func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, engine rt.Engine, trial bool) error {
-	if p.Format != "ARW" {
-		return errors.New("首版仅支持 Sony ARW 显影")
+
+func uploadCandidate(ctx context.Context, candidate rt.Candidate) ([]byte, error) {
+	file, err := os.OpenFile(candidate.Path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
 	}
-	width, height, err := media.RAWDimensions(ctx, p.Path)
+	defer file.Close()
+	before, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > 128<<20 {
+		return nil, errors.New("工作文件不是可发送的 JPEG")
+	}
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(file, before.Size()+1))
+	if err != nil {
+		return nil, err
+	}
+	if n != before.Size() || hex.EncodeToString(hash.Sum(nil)) != candidate.SHA256 {
+		return nil, errors.New("工作文件已损坏或缺失，请重新创建版本")
+	}
+	preview, err := media.UploadJPEGFile(ctx, file, candidate.Path, previewEdge)
+	if err != nil {
+		return nil, err
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if before.Size() != after.Size() || before.Sys().(*syscall.Stat_t).Ctim != after.Sys().(*syscall.Stat_t).Ctim {
+		return nil, errors.New("预览生成期间工作文件已变化")
+	}
+	return preview, nil
+}
+
+func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, engine rt.Engine, trial bool) error {
+	width, height, err := media.SourceDimensions(ctx, p.Path)
 	if err != nil {
 		return err
 	}
-	protection := rt.Protection{Width: width, Height: height, LockFrame: i.Protect}
+	protection := rt.Protection{Width: width, Height: height, LockFrame: i.Protect, ExactDimensions: p.Format == "JPEG"}
 	render := func(plan rt.Plan) (rt.Candidate, error) {
-		return engine.Render(ctx, rt.RenderRequest{Source: p.Path, SourceSHA256: p.Revision, Directory: filepath.Join(s.Root, "works", fmt.Sprint(j.ID)), Plan: plan, Protection: protection})
+		return engine.Render(ctx, rt.RenderRequest{
+			Source: p.Path, SourceSHA256: p.Revision, Directory: filepath.Join(s.Root, "works", fmt.Sprint(j.ID)),
+			Plan: plan, Protection: protection, ProfileVersion: j.ProfileVersion,
+		})
 	}
 	if i.Baseline.Path == "" {
-		var err error
-		i.Baseline, err = render(rt.Plan{Intent: "本地基准显影"})
-		if err != nil {
-			return err
+		i.Baseline, i.BaselineReused = s.reusableBaseline(ctx, *j, *i, protection)
+		if !i.BaselineReused {
+			i.Baseline, err = render(neutralPlan())
+			if err != nil {
+				return err
+			}
 		}
 		if err = s.checkpoint(ctx, j); err != nil {
 			return err
 		}
-	} else if err := checkCandidate(i.Baseline); err != nil {
+	} else if err := checkBaseline(i.Baseline, protection); err != nil {
 		return err
 	}
 	if j.Kind == Base {
@@ -276,29 +315,16 @@ func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, eng
 	protection.ExactDimensions = true
 	for {
 		if i.Plan.Intent == "" {
-			reference := ""
-			if j.Parent != 0 {
-				if old, err := s.Get(j.Parent); err == nil {
-					for _, x := range old.Items {
-						if x.ID == i.ID && x.Revision == i.Revision && x.Plan.Intent != "" {
-							prev, _ := json.Marshal(x.Plan)
-							reference = "上版参数：" + string(prev)
-							break
-						}
-					}
-				}
+			reference, err := s.planReference(j, i)
+			if err != nil {
+				return err
 			}
-			if j.Approved && len(j.ApprovedPlans) > 0 {
-				// A later adaptive edit must never become the style source.
-				styles, _ := json.Marshal(j.ApprovedPlans)
-				reference += " 已采用的组照风格参考，逐张适配曝光与白平衡：" + string(styles)
-			}
-			prompt := fmt.Sprintf("为 P1 制定原片显影方案。调整意图一句话，保留肌肤、雪面纹理和高光层次，不增删内容，不点修。只有用户允许且有明显收益才裁剪，并在意图中说明。原图 %dx%d，锁定画幅=%t。只输出符合以下 schema 的单个对象，未用字段省略。%s\n%s\n用户要求：%s\n复审建议：%s", protection.Width, protection.Height, i.Protect, rt.PlanSchema(), reference, j.Prompt, i.Guidance)
+			prompt := fmt.Sprintf("为 P1 的本地基准制定完整原片显影方案。调整意图一句话，保留肌肤、雪面纹理和高光层次，不增删内容，不点修。只有用户允许且有明显收益才裁剪，并在意图中说明。原图 %dx%d，锁定画幅=%t。只输出符合以下 schema 的单个对象，未用字段省略。%s\n%s\n用户要求：%s\n保留要求：%s\n复审建议：%s", protection.Width, protection.Height, i.Protect, editPlanSchema(j.ProfileVersion), reference, j.Prompt, j.Preservation, i.Guidance)
 			b, err := s.ask(ctx, j, Planner, prompt, *i)
 			if err != nil {
 				return err
 			}
-			plan, err := rt.DecodePlan(b, protection)
+			plan, err := decodeEditPlan(b, protection, j.ProfileVersion)
 			if err != nil {
 				return err
 			}
@@ -322,7 +348,7 @@ func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, eng
 			if err = s.checkpoint(ctx, j); err != nil {
 				return err
 			}
-		} else if err := checkCandidate(i.Output); err != nil {
+		} else if err := checkVersion(j.version(*i)); err != nil {
 			return err
 		}
 		if trial {
@@ -330,20 +356,47 @@ func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, eng
 			return nil
 		}
 
-		b, err := s.ask(ctx, j, Reviewer, fmt.Sprintf(`P1 第一张为本地基准，第二张为候选。核对用户要求、画幅、保留细节、肤色与风格。锁定画幅=%t，目标：%s，调整：%s。只输出 {"verdict":"pass","reason":"依据"}，verdict 为 pass、retry 或 unsure。不能确认的细节用 unsure，需重新调整用 retry，禁止解除保护。`, i.Protect, j.Prompt, i.Plan.Intent), *i)
+		requiresConfirmation := j.Preservation != ""
+		confirmed := i.ConfirmedSHA256 != "" && i.ConfirmedSHA256 == i.Output.SHA256
+		if j.ReviewMode == ReviewManual {
+			i.Review = "已通过本地技术质检，请核对意图、保留细节和画幅"
+			if j.Representative != nil || len(j.StyleVersions) > 0 {
+				i.Consistency = "请与已采用的组照代表图比较色调、反差和氛围"
+			}
+			finishReview(j, i, confirmed)
+			return nil
+		}
+		group, err := s.groupReference(j, *i)
 		if err != nil {
 			return err
 		}
-		var v struct{ Verdict, Reason string }
+		groupPrompt := ""
+		if group != nil {
+			groupPrompt = `第三张为已采用的代表图。比较候选和代表图的调色取向、反差和氛围，适当允许场景和光线差异。另返回 "consistency":"pass" 或 "unsure" 和 "consistency_reason":"组照一致性依据"。`
+		}
+		b, err := s.ask(ctx, j, Reviewer, fmt.Sprintf(`P1 第一张为本地基准，第二张为候选。核对用户要求、画幅、保留细节、肤色与风格。锁定画幅=%t，目标：%s，保留要求：%s，调整：%s。只输出 {"verdict":"pass","reason":"依据"}，verdict 为 pass、retry 或 unsure。不能确认的细节用 unsure，需重新调整用 retry，禁止解除保护。%s`, i.Protect, j.Prompt, j.Preservation, i.Plan.Intent, groupPrompt), *i)
+		if err != nil {
+			return err
+		}
+		var v struct {
+			Verdict, Reason, Consistency string
+			ConsistencyReason            string `json:"consistency_reason"`
+		}
 		if strict(b, &v) != nil || v.Reason == "" {
 			i.Review = "复审答复不明确"
 			i.State = Manual
 			return nil
 		}
 		if v.Verdict == "retry" && len(i.Previous) == 0 && i.State != Trial {
+			previous := j.version(*i)
+			previous.State = Manual
+			previous.Review = v.Reason
+			i.PriorVersions = append(i.PriorVersions, previous)
 			i.Previous = append(i.Previous, i.Output)
 			i.Output = rt.Candidate{}
 			i.Plan = rt.Plan{}
+			i.AdoptedSHA256 = ""
+			i.ConfirmedSHA256 = ""
 			i.Guidance = v.Reason
 			if err := s.checkpoint(ctx, j); err != nil {
 				return err
@@ -351,11 +404,14 @@ func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, eng
 			continue
 		}
 		i.Review = v.Reason
-		if v.Verdict == "pass" {
-			i.State = Reviewed
-		} else {
-			i.State = Manual
+		groupPass := group == nil || v.Consistency == "pass" && strings.TrimSpace(v.ConsistencyReason) != ""
+		if group != nil {
+			i.Consistency = strings.TrimSpace(v.ConsistencyReason)
+			if i.Consistency == "" {
+				i.Consistency = "组照风格一致性待确认"
+			}
 		}
+		finishReview(j, i, v.Verdict == "pass" && groupPass && (!j.explicitEdits() || !requiresConfirmation || confirmed))
 		return nil
 	}
 }

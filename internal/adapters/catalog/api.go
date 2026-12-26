@@ -32,7 +32,9 @@ type Query struct {
 	MinStars                                                             int
 	Exported, Available                                                  *bool
 	Limit, Offset                                                        int
-	MatchesOnly                                                          bool // Restrict Search hits without changing its scope-wide evidence counts.
+	RecursiveDirectory, MergePairs                                       bool
+	Supplement                                                           Evidence `json:"-"`
+	MatchesOnly                                                          bool     // Restrict Search hits without changing its scope-wide evidence counts.
 }
 
 type Evidence string

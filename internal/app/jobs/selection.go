@@ -24,6 +24,7 @@ type Decision struct {
 	Photo    int64
 	Action   string
 	Replaced []int64
+	Previous map[int64]string `json:",omitempty"`
 }
 
 func (s *Service) Selection(id int64) (Selection, error) {
@@ -91,7 +92,24 @@ func (s *Service) Decide(id, photo int64, action, requirements string) (Selectio
 	}
 	d := Decision{At: time.Now(), Photo: photo, Action: action}
 	item := j.Items[idx]
+	if action == "必选" || action == "排除" || action == "恢复推荐" || action == "替换本组首选" {
+		d.Previous = map[int64]string{photo: c.Picks[photo]}
+	}
 	switch action {
+	case "撤销选片":
+		if len(c.History) == 0 || c.History[len(c.History)-1].Previous == nil {
+			return Selection{}, errors.New("没有可撤销的选片决定")
+		}
+		last := c.History[len(c.History)-1]
+		for key, previous := range last.Previous {
+			if previous == "" {
+				delete(c.Picks, key)
+			} else {
+				c.Picks[key] = previous
+			}
+		}
+		c.History = c.History[:len(c.History)-1]
+		return c, s.Journal.Put("selection", id, c)
 	case "必选", "排除":
 		c.Picks[photo] = action
 	case "恢复推荐":
@@ -104,9 +122,10 @@ func (s *Service) Decide(id, photo int64, action, requirements string) (Selectio
 		}
 		delete(c.Frames, photo)
 	case "替换本组首选":
-		for _, old := range j.Items {
+		for k, old := range j.Items {
 			r := c.Ref(old)
-			if old.ID != photo && old.Group == item.Group && (r.Pick == "必选" || r.Pick == "" && old.Rank == "首选") {
+			if old.ID != photo && j.GroupKey(k) == j.GroupKey(idx) && (r.Pick == "必选" || r.Pick == "" && old.Rank == "首选") {
+				d.Previous[old.ID] = c.Picks[old.ID]
 				c.Picks[old.ID] = "排除"
 				d.Replaced = append(d.Replaced, old.ID)
 			}

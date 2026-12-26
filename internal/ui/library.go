@@ -111,7 +111,9 @@ func (a *Desktop) library(c *u.Context) {
 					a.show(cat.Query{})
 				}
 				if quiet(c, "仅看已选  "+fmt.Sprint(a.selection.Len()), a.only).Justify(u.Start).Disabled(a.selection.Len() == 0 && !a.only).Clicked() {
+					a.rememberSelection()
 					a.only = !a.only
+					a.query.Offset = 0
 					a.pos = -1
 					a.reload()
 				}
@@ -123,7 +125,7 @@ func (a *Desktop) library(c *u.Context) {
 					a.show(cat.Query{Exported: &yes})
 				}
 				row(c).MarginTop(18).Children(func() {
-					label(c, "  拍摄目录")
+					label(c, "  拍摄目录 / 事件")
 					spacer(c)
 					if quiet(c, "＋", false).Clicked() {
 						a.choose("加入目录", true, a.importDir)
@@ -131,11 +133,52 @@ func (a *Desktop) library(c *u.Context) {
 				})
 				for _, d := range a.prefs.Folders {
 					if quiet(c.Key(d), "▱  "+short(filepath.Base(d), 14), a.query.Directory == d).Justify(u.Start).Clicked() {
-						a.show(cat.Query{Directory: d})
+						a.show(cat.Query{Directory: d, RecursiveDirectory: a.recursive})
 					}
 				}
 				if a.query.Directory != "" && quiet(c, "刷新此目录", false).Clicked() {
 					a.importDir(a.query.Directory)
+				}
+				if quiet(c, "递归导入子目录", a.recursive).Clicked() {
+					a.recursive = !a.recursive
+				}
+				a.loadGroups()
+				label(c, "  拍摄日期").MarginTop(16)
+				for _, group := range a.dates {
+					group := group
+					if quiet(c.Key("date"+group.Label), fmt.Sprintf("%s · %d", group.Label, group.Count), false).Justify(u.Start).Clicked() {
+						a.show(group.Query)
+					}
+				}
+				label(c, "  最近拍摄事件").MarginTop(16)
+				for index, group := range a.events {
+					group := group
+					if quiet(c.Key(fmt.Sprintf("event%d", index)), fmt.Sprintf("%s · %d", short(group.Label, 17), group.Count), false).Justify(u.Start).Clicked() {
+						a.show(group.Query)
+					}
+				}
+				label(c, "  智能相册").MarginTop(20)
+				a.loadSmartAlbums()
+				for _, album := range a.smartAlbums {
+					album := album
+					row(c.Key("smart" + fmt.Sprint(album.ID))).Children(func() {
+						if quiet(c, short(album.Name, 12), false).Grow(1).MinWidth(0).Clicked() {
+							a.show(album.Query)
+						}
+						if quiet(c, "×", false).Clicked() {
+							a.ask("移除智能相册「"+album.Name+"」？不会移除照片。", func() {
+								if err := a.w.Library.DeleteSmartAlbum(a.ctx, album.ID); err != nil {
+									a.notice = err.Error()
+									return
+								}
+								a.smartLoaded = false
+							})
+						}
+					})
+				}
+				u.TextInput(c, &a.smartName).Placeholder("智能相册名称")
+				if u.Button(c, "保存当前查询").Clicked() {
+					a.saveSmartAlbum()
 				}
 				label(c, "  虚拟相册").MarginTop(20)
 				for _, id := range slices.Sorted(maps.Keys(a.albums)) {
@@ -168,15 +211,11 @@ func (a *Desktop) library(c *u.Context) {
 				spacer(c)
 				if a.matched > 240 {
 					if quiet(c, "‹", false).Disabled(a.query.Offset == 0).Clicked() {
-						q := a.query
-						q.Offset -= 240
-						a.show(q)
+						a.turnPage(max(0, a.query.Offset-240))
 					}
 					label(c, fmt.Sprintf("%d/%d", a.query.Offset/240+1, (a.matched+239)/240))
 					if quiet(c, "›", false).Disabled(a.query.Offset+240 >= a.matched).Clicked() {
-						q := a.query
-						q.Offset += 240
-						a.show(q)
+						a.turnPage(a.query.Offset + 240)
 					}
 				}
 				if len(a.back) > 0 && quiet(c, "上一步", false).Clicked() {
@@ -186,6 +225,24 @@ func (a *Desktop) library(c *u.Context) {
 				}
 				if quiet(c, "整理与信息", a.details).Clicked() {
 					a.details = !a.details
+				}
+			})
+			row(c).Children(func() {
+				if quiet(c, "合并 RAW + JPEG", a.query.MergePairs).Clicked() {
+					q := a.query
+					q.MergePairs = !q.MergePairs
+					q.Offset = 0
+					a.show(q)
+				}
+				label(c, "缩略图")
+				if a.thumbSize == "" {
+					a.thumbSize = "中"
+				}
+				u.Select(c, &a.thumbSize, []string{"小", "中", "大"}).Width(80)
+				if p := a.current(); !p.TakenAt.IsZero() && quiet(c, "拍摄日", false).Clicked() {
+					d := p.TakenAt.Local()
+					start := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, d.Location())
+					a.show(cat.Query{Since: start, Until: start.AddDate(0, 0, 1)})
 				}
 			})
 			row(c).Children(func() {
@@ -204,7 +261,7 @@ func (a *Desktop) library(c *u.Context) {
 			if a.filters {
 				u.Column(c).Padding(10).Background(panel).Gap(8).Radius(8).Children(func() {
 					row(c).Children(func() {
-						u.Select(c, &a.format, []string{"全部格式", "ARW", "JPEG"}).Grow(1)
+						u.Select(c, &a.format, []string{"全部格式", "ARW", "DNG", "JPEG"}).Grow(1)
 						u.Select(c, &a.orientation, orient).Grow(1)
 						u.Select(c, &a.rating, []string{"不限星级", "1 星以上", "2 星以上", "3 星以上", "4 星以上", "5 星以上"}).Grow(1)
 					})
@@ -229,8 +286,13 @@ func (a *Desktop) library(c *u.Context) {
 			}
 			if len(a.evidence.Counts) > 0 {
 				m := a.evidence.Counts
-				label(c, fmt.Sprintf("命中 %d   ·   不匹配 %d   ·   证据不足 %d   ·   未识别 %d   ·   失败 %d", m[cat.Match], m[cat.NoMatch], m[cat.Insufficient], m[cat.Unrecognized], m[cat.Failed]))
+				label(c, fmt.Sprintf("明确匹配 %d   ·   不匹配 %d   ·   证据不足 %d   ·   未识别 %d   ·   失败 %d", m[cat.Match], m[cat.NoMatch], m[cat.Insufficient], m[cat.Unrecognized], m[cat.Failed]))
 				row(c).Children(func() {
+					for _, kind := range []cat.Evidence{cat.Insufficient, cat.Unrecognized, cat.Failed} {
+						if m[kind] > 0 && quiet(c, map[cat.Evidence]string{cat.Insufficient: "可能相关", cat.Unrecognized: "尚未识别", cat.Failed: "识别失败"}[kind], a.extraGeneration == a.generation && a.extraKind == kind).Clicked() {
+							a.loadExtraHits(kind, 0)
+						}
+					}
 					for _, e := range []cat.Evidence{cat.Insufficient, cat.Unrecognized, cat.Failed} {
 						if m[e] > 0 && u.Button(c, map[cat.Evidence]string{cat.Insufficient: "定向复查", cat.Unrecognized: "补充识别", cat.Failed: "重试识别"}[e]).Clicked() {
 							q := a.query
@@ -255,15 +317,59 @@ func (a *Desktop) library(c *u.Context) {
 					}
 				})
 			}
+			if len(a.extraHits) > 0 && a.extraGeneration == a.generation {
+				row(c).Children(func() {
+					label(c, "补充结果 · 不自动加入任务")
+					if u.Button(c, "上组").Disabled(a.extraOffset == 0).Clicked() {
+						a.loadExtraHits(a.extraKind, a.extraOffset-12)
+					}
+					if u.Button(c, "下组").Disabled(a.extraOffset+12 >= a.evidence.Counts[a.extraKind]).Clicked() {
+						a.loadExtraHits(a.extraKind, a.extraOffset+12)
+					}
+				})
+				u.Scroll(c).Height(150).Children(func() {
+					for _, h := range a.extraHits {
+						h := h
+						row(c.Key(h.Photo.ID)).Height(48).Children(func() {
+							pic := a.load(original(h.Photo), media.Thumbnail)
+							if pic.bitmap != nil {
+								u.Image(c, pic.bitmap).Size(42, 42).Fit(u.Contain)
+							}
+							reason := map[cat.Evidence]string{cat.Insufficient: "证据不足，可能相关", cat.Unrecognized: "尚未识别", cat.Failed: "识别失败"}[h.Evidence]
+							if h.Evidence == cat.Insufficient {
+								reason = h.Basis
+							}
+							label(c, h.Photo.Name+" · "+reason).SingleLine().Grow(1).MinWidth(0)
+							if u.Button(c, "查看").Clicked() {
+								a.openPair([]source{original(h.Photo)})
+								a.viewRefs = a.w.Refs([]cat.Photo{h.Photo})
+							}
+						})
+					}
+				})
+				if quiet(c, "关闭补充结果", false).Clicked() {
+					a.extraHits = nil
+				}
+			}
 			if a.queryPending {
 				label(c, "正在查询本地索引…")
 				return
 			}
 			if len(a.photos) == 0 {
+				if len(a.evidence.Counts) > 0 {
+					label(c, "暂无明确匹配，可查看上方补充结果。")
+					return
+				}
 				a.empty(c)
 				return
 			}
-			g := u.GridView(c, &a.grid, len(a.photos), 178, 179, func(k int) {
+			cellSize := float32(178)
+			if a.thumbSize == "小" {
+				cellSize = 128
+			} else if a.thumbSize == "大" {
+				cellSize = 240
+			}
+			g := u.GridView(c, &a.grid, len(a.photos), cellSize, cellSize+1, func(k int) {
 				p := a.photos[k]
 				sel := a.selection.Has(p.ID)
 				cell := u.Column(c).Fill().Radius(7).Padding(5).Gap(4).Background(panel)
@@ -305,7 +411,7 @@ func (a *Desktop) library(c *u.Context) {
 			if g.Changed() {
 				a.scopeChoice = ""
 			}
-			if g.Submitted() || (!a.composing && c.Shortcut(0, u.KeySpace)) {
+			if g.Submitted() || (!a.composing && !a.typing && c.Shortcut(0, u.KeySpace)) {
 				a.openCurrent()
 			}
 			row(c).Children(func() {
@@ -323,10 +429,10 @@ func (a *Desktop) library(c *u.Context) {
 						}
 					}
 				} else {
-					label(c, "双击查看   ·   Ctrl 多选   ·   Shift 连选").SingleLine()
+					label(c, "双击查看   ·   Ctrl 多选   ·   Shift 连选").SingleLine().MinWidth(0)
 				}
 				spacer(c)
-				for _, kind := range []string{jobs.Inspect, jobs.Select, jobs.Edit} {
+				for _, kind := range []string{jobs.Inspect, jobs.LocalSelect, jobs.Select, jobs.Edit} {
 					if u.Button(c, kind).Clicked() {
 						a.propose(kind, a.prompt, a.w.Refs(a.scope()), 0)
 					}
@@ -352,11 +458,11 @@ func (a *Desktop) empty(c *u.Context) {
 		}
 		u.Image(c, landscape).Size(224, 140)
 		title(c, "从一次拍摄开始")
-		u.Text(c, "加入本地目录，浏览和整理 ARW 与 JPEG。").TextColor(muted)
+		u.Text(c, "加入本地目录，浏览和整理 ARW、DNG 与 JPEG。").TextColor(muted)
 		if u.PrimaryButton(c, "选择照片目录").Height(40).Width(168).Clicked() {
 			a.choose("选择照片目录", true, a.importDir)
 		}
-		label(c, "只索引第一层  ·  原片留在原处  ·  不会自动上传")
+		label(c, "可选递归导入  ·  原片留在原处  ·  不会自动上传")
 	})
 }
 func ids(ps []cat.Photo) []int64 {
@@ -429,12 +535,17 @@ func (a *Desktop) inspector(c *u.Context) {
 		if p.ID > 0 {
 			label(c, p.Name)
 			for _, job := range a.jobs {
-				if job.Kind != jobs.Edit {
+				if job.Kind != jobs.Edit || job.DeliveryOnly {
 					continue
 				}
 				for _, item := range job.Items {
 					if item.ID == p.ID && item.Revision == p.Revision && item.Output.SHA256 != "" {
-						if u.Button(c.Key(job.ID), fmt.Sprintf("查看第 %d 版 · %s", a.version(job), job.State)).Clicked() {
+						n := item.VersionNumber
+						if n == 0 {
+							n = a.version(job)
+						}
+						if u.Button(c.Key(job.ID), fmt.Sprintf("查看第 %d 版 · %s", n, job.State)).Clicked() {
+							a.focusPhoto(p.ID)
 							a.currentJob = job.ID
 							a.nav(studio)
 						}
@@ -443,7 +554,7 @@ func (a *Desktop) inspector(c *u.Context) {
 			}
 			date := "未知"
 			if !p.TakenAt.IsZero() {
-				date = p.TakenAt.Format(time.DateTime)
+				date = p.TakenAt.Local().Format(time.DateTime)
 			}
 			label(c, fmt.Sprintf("%d × %d   %s\n%s\n%s", p.Width, p.Height, p.Camera, date, strings.Join(p.Tags, " · ")))
 			if p.Error != "" {

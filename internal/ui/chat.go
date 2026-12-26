@@ -43,6 +43,7 @@ func (a *Desktop) composer(c *u.Context) {
 			}
 		}
 		input := u.TextInput(c, &a.prompt).Grow(1).MinWidth(60).Height(40).Placeholder("找照片，或描述你想要的效果…     Ctrl + K")
+		a.typing = input.Focused()
 		if a.focus {
 			input.Focus()
 			a.focus = false
@@ -82,7 +83,7 @@ func (a *Desktop) chatPanel(c *u.Context) {
 		}
 		u.Scroll(c).Grow(1).Gap(12).Children(func() {
 			if len(a.messages) == 0 {
-				label(c, "先选定范围，再输入要求。首次发送文字和每次传图都需确认。")
+				label(c, "先选定范围，再输入要求。首次发送文字需确认，图片按授权范围发送。")
 			}
 			for _, m := range a.messages {
 				u.Column(c.Key(m.ID)).Padding(10).Gap(7).Background(raised).Radius(7).Children(func() {
@@ -207,13 +208,18 @@ func (a *Desktop) submit() {
 		}
 	}
 	if m := versionNo.FindStringSubmatch(input); m != nil && !strings.Contains(input, "再试") {
-		chain := a.versions(j)
 		n := number(m[1])
-		if n < 1 || n > len(chain) || parent == 0 {
+		var version jobs.Job
+		for _, v := range a.versions(j) {
+			if a.version(v) == n && !v.DeliveryOnly {
+				version = v
+				break
+			}
+		}
+		if n < 1 || version.ID == 0 || parent == 0 {
 			a.notice = "请先在创作空间打开对应作品，核对版本号"
 			return
 		}
-		version := chain[n-1]
 		a.currentJob = version.ID
 		a.page = studio
 		a.prompt = ""
@@ -276,9 +282,9 @@ func (a *Desktop) submit() {
 				return
 			}
 			var groups []string
-			for _, i := range j.Items {
-				if !slices.Contains(groups, i.Group) {
-					groups = append(groups, i.Group)
+			for k := range j.Items {
+				if !slices.Contains(groups, j.GroupKey(k)) {
+					groups = append(groups, j.GroupKey(k))
 				}
 			}
 			if n < 1 || n > len(groups) {
@@ -286,8 +292,8 @@ func (a *Desktop) submit() {
 				return
 			}
 			refs = nil
-			for _, i := range j.Items {
-				if i.Group == groups[n-1] {
+			for k, i := range j.Items {
+				if j.GroupKey(k) == groups[n-1] {
 					refs = append(refs, a.choices(j.ID).Ref(i))
 				}
 			}
