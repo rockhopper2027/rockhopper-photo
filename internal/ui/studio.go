@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"autophoto/internal/adapters/media"
 	"autophoto/internal/app"
@@ -15,7 +16,7 @@ import (
 
 func (a *Desktop) studioThumb(c *u.Context, src source, w, h float32) {
 	if src.path != "" {
-		pic := a.load(src, media.Thumbnail)
+		pic := a.galleryPreview(src)
 		if pic.bitmap != nil {
 			u.Image(c, pic.bitmap).Size(w, h).Fit(u.Contain)
 			return
@@ -25,6 +26,9 @@ func (a *Desktop) studioThumb(c *u.Context, src source, w, h float32) {
 }
 func (a *Desktop) studioSource(i jobs.Item) source {
 	if i.Output.Path != "" {
+		if i.AdoptedSHA256 != "" && i.AdoptedSHA256 == i.Output.SHA256 {
+			return candidate(i.Output, "已采用版本")
+		}
 		return candidate(i.Output, "候选版")
 	}
 	if i.Baseline.Path != "" {
@@ -33,29 +37,29 @@ func (a *Desktop) studioSource(i jobs.Item) source {
 	if src, ok := a.taskSources[i.ID]; ok && src.rev == i.Revision {
 		return src
 	}
-	return source{name: "等待预览"}
+	if a.taskSources != nil && a.sourceJob != 0 {
+		return source{name: "原片不可用或已更改"}
+	}
+	return source{name: "正在读取照片…"}
 }
 func (a *Desktop) focusPhoto(id int64) {
 	a.photoID = id
 	a.compareVersion = 0
+	a.showReview = false
+	a.detail = detailPoint{}
 	a.large = false
 	a.panX, a.panY = 0, 0
 }
 func (a *Desktop) studioPage(c *u.Context) {
 	j := a.job()
 	if len(j.Items) == 0 {
-		u.Column(c).Grow(1).Center().Gap(15).Children(func() {
-			title(c, "从一张照片开始")
-			label(c, "在照片库选择作品，点「选片」或「修图」开始。")
-			if u.PrimaryButton(c, "前往照片库").Clicked() {
-				a.nav(gallery)
-			}
-		})
+		a.emptyWorkspace(c)
 		return
 	}
 	a.taskPhotos(j)
 	if a.editJob != j.ID {
 		a.editJob = j.ID
+		a.wipe, a.split = false, .5
 		if j.Style != "" {
 			a.style.Style = j.Style
 		}
@@ -72,7 +76,7 @@ func (a *Desktop) studioPage(c *u.Context) {
 		k = 0
 		a.focusPhoto(j.Items[0].ID)
 	}
-	if !a.typing && a.confirm == "" {
+	if !a.typing && a.confirm == "" && a.sheet == nil && !a.helpOpen {
 		if c.Shortcut(0, u.KeyLeft) && k > 0 {
 			k--
 			a.focusPhoto(j.Items[k].ID)
@@ -81,8 +85,14 @@ func (a *Desktop) studioPage(c *u.Context) {
 			k++
 			a.focusPhoto(j.Items[k].ID)
 		}
-		if c.Shortcut(0, u.KeyZ) {
-			a.large = !a.large
+		if c.Shortcut(0, u.KeyZ) && !c.ShortcutRepeated() {
+			a.zoomStudio(j.Items[k])
+		}
+		if c.Shortcut(0, u.KeyF) && !c.ShortcutRepeated() {
+			a.immersive = !a.immersive
+		}
+		if c.Shortcut(0, u.KeyC) && !c.ShortcutRepeated() && j.Items[k].Output.Path != "" && j.Items[k].Baseline.Path != "" {
+			a.wipe = !a.wipe
 		}
 		if j.Kind == jobs.Select && j.State == jobs.Done {
 			if c.Shortcut(u.Ctrl, u.KeyZ) && !c.ShortcutRepeated() {
@@ -97,122 +107,168 @@ func (a *Desktop) studioPage(c *u.Context) {
 		}
 	}
 	i := j.Items[k]
-	row(c).Padding(8, 16).Background(panel).Children(func() {
-		name := fmt.Sprintf("照片 %d", i.ID)
-		if src := a.taskSources[i.ID]; src.path != "" {
-			name = filepath.Base(src.path)
-		}
-		u.Text(c, short(name, 24)).Bold().SingleLine().MinWidth(0)
-		label(c, fmt.Sprintf("%d / %d   ·   %s", k+1, len(j.Items), j.State)).TextColor(accent)
-		spacer(c)
-		if j.State == jobs.Trial {
-			if u.PrimaryButton(c, "采用此版并复审").Clicked() {
-				a.run(j, "采用", "", 0)
-			}
-		}
-		if !j.DeliveryOnly && (j.CanPublish(i) || i.State == jobs.Delivered) && i.Output.Path != "" && i.AdoptedSHA256 == i.Output.SHA256 {
-			if u.Button(c, "应用到组照").Clicked() {
-				a.applyReference(j, i)
-			}
-		}
-		if j.State == jobs.Ready || j.State == jobs.Manual {
-			if count := publishCount(j); count > 0 && u.PrimaryButton(c, fmt.Sprintf("导出 %d 张", count)).Clicked() {
-				a.export(j)
-			}
-		}
-		if len(a.tray) > 0 && u.Button(c, fmt.Sprintf("汇集交付 · %d", len(a.tray))).Clicked() {
-			a.assemble()
-		}
-	})
+	selectionDone := j.Kind == jobs.Select && j.State == jobs.Done
 	u.Row(c).Grow(1).MinHeight(0).AlignItems(u.Stretch).Children(func() {
 		u.Column(c).Grow(1).MinWidth(0).Clip().Children(func() {
-			a.workCanvas(c, i)
-			a.filmstrip(c, j, k)
+			a.workCanvas(c, j, i, k)
+			if !a.immersive && len(j.Items) > 1 {
+				a.filmstrip(c, j, k)
+			}
 		})
-		u.Scroll(c.Key(j.ID)).Width(310).MinHeight(0).Padding(14).Gap(10).Background(panel).Children(func() {
-			if j.Reason != "" {
-				u.Text(c, j.Reason).TextColor(accent)
-			}
-			if j.Stage != "" {
-				label(c, j.Stage)
-			}
-			if j.State == jobs.Consent {
-				u.Text(c, j.Prompt).FontSize(13)
-				if j.Preservation != "" {
-					label(c, "保留要求 · "+j.Preservation)
-				}
-			}
-			if j.State == jobs.Consent || j.State == jobs.Running || j.State == jobs.Failed || j.State == jobs.Partial || j.State == jobs.Paused || j.State == jobs.Queued || j.Kind == jobs.Select || j.Kind == jobs.Inspect {
-				a.jobActions(c, j)
-			} else {
-				a.authorizationInfo(c, j)
-			}
-			if j.DeliveryOnly {
-				label(c, fmt.Sprintf("已汇集 · %s · v%d", i.DeliveryStyle, i.VersionNumber))
-				if i.FromVersion != nil && u.Button(c, "打开来源版本").Clicked() {
-					a.currentJob = i.FromVersion.JobID
-				}
-			} else if j.Kind == jobs.Edit {
-				a.editPanel(c, j, i, k)
-			}
-			if j.Kind == jobs.Select && j.State == jobs.Done {
+		if a.immersive || a.narrow && a.chat {
+			return
+		}
+		u.Scroll(c.Key(j.ID)).Width(310).MinHeight(0).Padding(18).Gap(14).Background(panel).Border(1, line).BorderWidth(0, 0, 0, 1).Children(func() {
+			if selectionDone {
 				a.pickPanel(c, j, k)
+				return
 			}
-			if i.Reason != "" {
-				label(c, i.Reason)
-			}
-			if i.Receipt.Path != "" {
-				label(c, i.Receipt.Path)
-			}
-			if j.Destination != "" && u.Button(c, "打开交付目录").Clicked() {
-				a.work(func() error { return mygo.Shell.OpenPath(j.Destination) })
-			}
-			if j.State != jobs.Consent {
-				label(c, j.Prompt)
-			}
-			if quiet(c, "前往任务中心", false).Clicked() {
-				a.nav(tasks)
-			}
+			a.studioActions(c, j, i, k)
 		})
 	})
 }
 
+func (a *Desktop) studioActions(c *u.Context, j jobs.Job, i jobs.Item, k int) {
+	row(c).Children(func() {
+		title(c, taskTitle(j)).FontSize(17).SingleLine().MinWidth(0)
+		spacer(c)
+		label(c, j.State).TextColor(accent)
+	})
+	if j.Reason != "" {
+		u.Text(c, j.Reason).TextColor(accent).LineHeight(1.5)
+	}
+	if j.State == jobs.Running {
+		u.Progress(c, -1).Height(3).Label("任务运行中")
+		if j.Stage != "" {
+			u.Text(c, j.Stage).FontSize(14)
+		}
+		label(c, "可以返回图库，任务会在后台继续。")
+	}
+	if j.State == jobs.Consent {
+		if j.Preservation != "" {
+			label(c, "保留要求 · "+j.Preservation)
+		}
+	}
+	if j.State == jobs.Consent || j.State == jobs.Running || j.State == jobs.Failed || j.State == jobs.Partial || j.State == jobs.Paused || j.State == jobs.Queued || j.Kind == jobs.Select || j.Kind == jobs.Inspect {
+		a.jobActions(c, j)
+	} else {
+		a.authorizationInfo(c, j)
+	}
+	if j.State == jobs.Trial {
+		if remaining := len(j.Items) - j.Trials; remaining > 0 {
+			label(c, fmt.Sprintf("采用后，按此风格继续处理余下 %d 张。", remaining))
+		}
+		if primary(c, iconCheck, adoptionLabel(j)).Clicked() {
+			a.run(j, "采用", "", 0)
+		}
+	}
+	if j.State == jobs.Ready || j.State == jobs.Manual {
+		if count := publishCount(j); count > 0 {
+			name := fmt.Sprintf("导出 %d 张", count)
+			if count == len(j.Items) || j.CanPublish(i) {
+				if primary(c, iconExport, name).Clicked() {
+					a.export(j)
+				}
+			} else if tool(c, iconExport, name, false).Tooltip("仅导出已复核并采用的版本").Clicked() {
+				a.export(j)
+			}
+		}
+	}
+	delivered := i.Receipt.Path != "" && i.State == jobs.Delivered
+	if delivered {
+		u.Column(c).Gap(6).Children(func() {
+			row(c).Children(func() {
+				u.Icon(c, iconPicked).FontSize(18).TextColor(accent)
+				u.Text(c, filepath.Base(i.Receipt.Path)).SingleLine().MinWidth(0).Tooltip(i.Receipt.Path)
+			})
+			label(c, "成片 "+deliverySize(j, i)+"   ·   JPEG   ·   sRGB").MarginStart(26)
+		})
+	}
+	if delivered || j.Destination != "" {
+		row(c).Children(func() {
+			if delivered && primary(c, iconPhoto, "查看成片").Grow(1).Clicked() {
+				a.openReceipt(i)
+			}
+			if j.Destination != "" && tool(c, iconFolder, "打开目录", false).Grow(1).Height(36).Background(raised).Tooltip(j.Destination).Clicked() {
+				a.work(func() error { return mygo.Shell.OpenPath(j.Destination) })
+			}
+		})
+	}
+	if len(a.tray) > 0 && u.Button(c, fmt.Sprintf("汇集交付 · %d", len(a.tray))).Clicked() {
+		a.assemble()
+	}
+	if j.DeliveryOnly {
+		label(c, fmt.Sprintf("已汇集 · %s · v%d", i.DeliveryStyle, i.VersionNumber))
+		if i.FromVersion != nil && u.Button(c, "打开来源版本").Clicked() {
+			a.currentJob = i.FromVersion.JobID
+		}
+	} else if j.Kind == jobs.Edit {
+		a.editPanel(c, j, i, k)
+	}
+	if i.Reason != "" {
+		label(c, i.Reason).LineHeight(1.55)
+	}
+	if j.Kind != jobs.Edit && j.State != jobs.Consent && j.Prompt != "" {
+		label(c, requestTitle(j)).LineHeight(1.5)
+	}
+}
+
 func (a *Desktop) filmstrip(c *u.Context, j jobs.Job, k int) {
-	row(c).Padding(8, 10).Gap(6).Height(102).Background(panel).Children(func() {
-		if u.Button(c, "‹").Disabled(k == 0).Clicked() {
+	width, _ := c.Size()
+	if !a.narrow || !a.chat {
+		width -= 310
+	}
+	if a.chat {
+		width -= 334
+	}
+	count := max(2, int((width-106)/104))
+	start := max(0, min(k-count/2, len(j.Items)-count))
+	row(c).Padding(8, 12).Height(100).Gap(6).Background(bg).Children(func() {
+		if symbol(c, iconLeft, "上一张", false).Disabled(k == 0).Clicked() {
 			a.focusPhoto(j.Items[k-1].ID)
 		}
-		start := max(0, min(k-2, len(j.Items)-5))
-		for n := start; n < min(start+5, len(j.Items)); n++ {
+		spacer(c)
+		for n := start; n < min(start+count, len(j.Items)); n++ {
 			i := j.Items[n]
-			box := u.Column(c.Key(i.ID)).Grow(1).Width(0).MinWidth(0).Clip().AlignItems(u.Center).Padding(4).Gap(4).Radius(6).Focusable()
+			state := i.State
+			if i.Rank != "" {
+				state = pickLabel(a.choices(j.ID), i)
+			}
+			box := u.ButtonBase(c.Key(i.ID)).Column().Size(98, 82).Clip().AlignItems(u.Center).Padding(4).Gap(3).Radius(6).Label(fmt.Sprintf("第 %d 张 · %s", n+1, state))
 			if n == k {
-				box.Background(tint).Border(1, accent)
+				box.Border(1, accent).Background(tint)
 			} else if box.Hovered() {
 				box.Background(raised)
 			}
 			box.Children(func() {
-				a.studioThumb(c, a.studioSource(i), 76, 50)
-				state := i.State
-				if i.Rank != "" {
-					state = i.Rank
-					if r := a.choices(j.ID).Ref(i); r.Pick != "" {
-						state = r.Pick
-					}
+				a.studioThumb(c, a.studioSource(i), 84, 52)
+				caption := label(c, fmt.Sprintf("%02d   %s", n+1, state)).SingleLine()
+				if n == k || state == "必选" {
+					caption.TextColor(accent)
 				}
-				label(c, fmt.Sprintf("%02d  %s", n+1, state)).SingleLine()
 			})
 			if box.Clicked() {
 				a.focusPhoto(i.ID)
 			}
 		}
-		if u.Button(c, "›").Disabled(k == len(j.Items)-1).Clicked() {
+		spacer(c)
+		if symbol(c, iconRight, "下一张", false).Disabled(k == len(j.Items)-1).Clicked() {
 			a.focusPhoto(j.Items[k+1].ID)
 		}
 	})
 }
 
-func (a *Desktop) workCanvas(c *u.Context, i jobs.Item) {
+func (a *Desktop) zoomStudio(i jobs.Item) {
+	src := a.studioSource(i)
+	if src.path == "" || src.offline {
+		return
+	}
+	a.large = !a.large
+	a.detail = detailPoint{}
+	a.panX, a.panY = 0, 0
+}
+
+func (a *Desktop) workCanvas(c *u.Context, j jobs.Job, i jobs.Item, k int) {
 	right := a.studioSource(i)
 	left := candidate(i.Baseline, "本地基准")
 	if a.compareVersion != 0 {
@@ -228,143 +284,175 @@ func (a *Desktop) workCanvas(c *u.Context, i jobs.Item) {
 		}
 	}
 	pair := i.Output.Path != "" && left.path != ""
-	hold := false
-	row(c).Height(42).PaddingX(10).Children(func() {
-		if pair {
-			hold = quiet(c, "按住 B 看"+left.name, false).Pressed() || !a.typing && c.KeyDown(u.KeyB)
-			if quiet(c, "分割对比", a.wipe).Clicked() {
-				a.wipe = !a.wipe
-			}
-			if quiet(c, "打开对比", false).Clicked() {
-				if a.compareVersion == 0 {
-					left.crop = i.Plan.Crop
+	hold := pair && !c.FocusTakesText() && a.confirm == "" && c.KeyDown(u.KeyB)
+	if !a.immersive {
+		row(c).Height(54).PaddingX(16).Gap(5).Children(func() {
+			if pair {
+				hold = quiet(c, "按住 B 看"+left.name, false).Pressed() || hold
+				if quiet(c, "分割对比", a.wipe).Tooltip("开启或关闭分割对比   C").Clicked() {
+					a.wipe = !a.wipe
 				}
-				a.openPair([]source{left, right})
-				a.viewRefs = []domain.Ref{i.Ref}
+				if quiet(c, "打开对比", false).Clicked() {
+					if a.compareVersion == 0 {
+						left.crop = i.Plan.Crop
+					}
+					a.openPair([]source{left, right})
+					a.viewRefs = []domain.Ref{i.Ref}
+				}
+			} else {
+				name := fmt.Sprintf("照片 %d", i.ID)
+				if src := a.taskSources[i.ID]; src.path != "" {
+					name = filepath.Base(src.path)
+				}
+				u.Text(c, name).Bold().SingleLine().MinWidth(0).Tooltip(name)
 			}
-		} else {
-			label(c, right.name).SingleLine().Grow(1).MinWidth(0)
-		}
-		spacer(c)
-		if quiet(c, "100%  Z", a.large).Disabled(i.Baseline.Path == "").Clicked() {
-			a.large = !a.large
-			a.panX, a.panY = 0, 0
-		}
-	})
-	box := u.Box(c).Grow(1).MinHeight(0).Clip().Background(u.Hex("#0d0e0f"))
+			label(c, fmt.Sprintf("%d / %d", k+1, len(j.Items))).MarginStart(6).SingleLine()
+			spacer(c)
+			zoom := "100%  Z"
+			if a.large {
+				zoom = "适应窗口  Z"
+			}
+			if tool(c, iconZoom, zoom, a.large).Disabled(right.path == "" || right.offline).Clicked() {
+				a.zoomStudio(i)
+			}
+			if symbol(c, iconFocus, "沉浸", false).Tooltip("沉浸查看   F").Clicked() {
+				a.immersive = true
+			}
+		})
+	}
+	visible := right
+	if hold {
+		visible = left
+	}
+	pic := a.screenPicture(visible, a.large)
+	box := u.Box(c).Grow(1).MinHeight(0).Clip().Background(canvas)
 	r := box.Bounds()
-	large := a.large && i.Baseline.Path != ""
-	paint := func(src source) {
-		if src.path == "" {
-			u.Column(c).Fill().Center().Children(func() { label(c, "正在读取照片…") })
-			return
-		}
-		kind := media.Quick
-		if large {
-			kind = media.Full
-		}
-		pic := a.load(src, kind)
-		if pic.bitmap == nil {
-			u.Column(c).Fill().Center().Children(func() { label(c, pic.status) })
-			return
-		}
-		w, h := float32(pic.width), float32(pic.height)
-		scale := min(r.W/w, r.H/h)
-		var x, y float32
-		if large {
-			scale = 1
-			if a.win != nil {
-				scale = 1 / float32(max(1, mygo.Screen.DisplayMatching(a.win.Bounds()).ScaleFactor))
-			}
-			x, y = a.panX, a.panY
-		}
-		w *= scale
-		h *= scale
-		u.Image(c, pic.bitmap).Absolute().Left((r.W-w)/2+x).Top((r.H-h)/2+y).Size(w, h).Fit(u.FillBox)
+	if a.large {
+		a.centerDetail(visible, pic, r, &a.panX, &a.panY)
 	}
-	box.Children(func() {
-		if r.W <= 0 || r.H <= 0 {
-			c.Invalidate()
-			return
+	a.paintPhoto(c, box, visible, pic, a.large, &a.panX, &a.panY)
+	if pair && !hold && a.wipe {
+		before := a.screenPicture(left, a.large)
+		scale := float32(0)
+		if a.large {
+			scale = 1 / a.screenScale()
 		}
+		box.Children(func() {
+			bar := u.Box(c).Absolute().Top(0).LeftPercent(100 * a.split).MarginStart(-12).Width(24).HeightPercent(100).Cursor(u.CursorResizeE)
+			if dx, _, ok := bar.Dragged(); ok && r.W > 0 {
+				a.split = max(.025, min(.975, a.split+dx/r.W))
+			}
+		})
+		split := a.split
+		box.DrawOver(func(p *u.Painter, r u.Rect) {
+			clip := r
+			clip.W = split * r.W
+			p.Clip(clip, 0, func() {
+				p.Fill(clip, canvas, 0)
+				if before.bitmap != nil {
+					drawPhoto(p, r, left, before, scale, a.panX, a.panY)
+				} else {
+					p.Text(r.X+15, r.Y+15, before.status, 12, muted)
+				}
+			})
+			at, mid := r.X+clip.W, r.Y+r.H/2
+			p.Fill(u.Rect{X: at - 1, Y: r.Y, W: 2, H: r.H}, accent, 0)
+			p.Fill(u.Rect{X: at - 10, Y: mid - 16, W: 20, H: 32}, accent, 10)
+			p.Icon(iconCompare, u.Rect{X: at - 7, Y: mid - 7, W: 14, H: 14}, bg)
+		})
+	} else if pair && !a.large && pic.bitmap != nil {
 		if hold {
-			paint(left)
-			return
+			a.screenPicture(right, false)
+		} else {
+			a.screenPicture(left, false)
 		}
-		paint(right)
-		if pair && a.wipe {
-			at := a.split * r.W
-			u.Box(c).Absolute().Top(0).Left(0).Size(at, r.H).Clip().Background(bg).Children(func() { paint(left) })
-			bar := u.Box(c).Absolute().Top(0).Left(at-10).Size(20, r.H)
-			bar.Children(func() { u.Box(c).Absolute().Left(9).Top(0).Size(2, r.H).Background(accent) })
-			if dx, _, ok := bar.Dragged(); ok {
-				a.split = max(.02, min(.98, a.split+dx/r.W))
+	} else if !pair && !a.large && pic.bitmap != nil && len(j.Items) > 1 {
+		for _, n := range []int{k + 1, k - 1} {
+			if n >= 0 && n < len(j.Items) {
+				a.screenPicture(a.studioSource(j.Items[n]), false)
 			}
 		}
-	})
-	if dx, dy, ok := box.Dragged(); ok && large && !(pair && a.wipe) {
-		a.panX += dx
-		a.panY += dy
 	}
-	if box.DoubleClicked() && i.Baseline.Path != "" {
-		a.large = !a.large
+	if dx, dy, ok := box.Dragged(); ok && a.large {
+		a.pan(r, pic, dx, dy, &a.panX, &a.panY)
 	}
-}
-
-func (a *Desktop) pickPanel(c *u.Context, j jobs.Job, k int) {
-	i := j.Items[k]
-	r := a.choices(j.ID).Ref(i)
-	u.Text(c, fmt.Sprintf("场景 %d · %s · %s", i.Scene, i.Group, i.Rank)).Bold()
-	row(c).Wrap().Children(func() {
-		for _, action := range []string{"必选", "排除", "替换本组首选", "恢复推荐"} {
-			if quiet(c, action, r.Pick == action).Clicked() {
-				a.quickPick(j, k, action)
+	zoomPointer(box, a.large)
+	if box.DoubleClicked() {
+		a.zoomStudio(i)
+		if a.large {
+			a.detail = detailAt(box, visible, pic)
+		}
+	}
+	if !a.immersive {
+		row(c).Padding(6, 16).Children(func() {
+			name := visible.name
+			if src := a.taskSources[i.ID]; src.path != "" && visible.path == src.path {
+				name = "JPEG 原图"
+				if media.IsRAW(src.path) {
+					name = "相机内嵌预览"
+				}
 			}
-		}
-		u.Checkbox(c, &a.autoNext, "自动前进")
-		if u.Button(c, "撤销选片").Clicked() {
-			a.quickPick(j, k, "撤销选片")
-		}
-		protect := "保护画幅"
-		if r.Protect {
-			protect = "解除保护"
-		}
-		if u.Button(c, protect).Disabled(i.Protect).Clicked() {
-			a.decide(j.ID, i.ID, protect, "")
-		}
-	})
-	for n, other := range j.Items {
-		if n == k || j.GroupKey(n) != j.GroupKey(k) {
-			continue
-		}
-		if u.Button(c.Key(n), fmt.Sprintf("对比第 %d 张 · %s", n+1, other.Rank)).Clicked() {
-			a.openPair([]source{a.studioSource(i), a.studioSource(other)})
-			a.viewRefs = []domain.Ref{i.Ref, other.Ref}
-		}
+			if pair && a.wipe && !hold {
+				name = "左 · " + left.name + "     右 · " + right.name
+			}
+			if src := a.taskSources[i.ID]; pair && src.path != "" {
+				name = filepath.Base(src.path) + "    ·    " + name
+			}
+			label(c, name).SingleLine().MinWidth(0).Tooltip(name)
+			spacer(c)
+			label(c, pic.status).SingleLine().MinWidth(0).Tooltip(pic.status)
+		})
 	}
 }
 
 func (a *Desktop) editPanel(c *u.Context, j jobs.Job, i jobs.Item, k int) {
-	if i.Protect {
-		label(c, "已锁定画幅").TextColor(accent)
-	}
 	if j.Preservation != "" && j.State != jobs.Consent {
-		label(c, "保留要求 · "+j.Preservation)
+		label(c, "保留要求 · "+j.Preservation).LineHeight(1.55).TextColor(accent)
 	}
-	if j.ReviewMode != "" && j.Delivery.MaxEdge > 0 {
-		label(c, fmt.Sprintf("交付预设 · 长边 ≤ %d px · JPEG %d", j.Delivery.MaxEdge, j.Delivery.JPEGQuality))
+	if j.ReviewMode != "" && j.Delivery.MaxEdge > 0 && i.State != jobs.Delivered {
+		label(c, deliveryFormat(j))
 	}
-	if i.BaselineReused {
-		label(c, "复用已校验基准")
+	if i.Protect || i.BaselineReused {
+		row(c).Children(func() {
+			if i.Protect {
+				label(c, "已锁定画幅").TextColor(accent)
+			}
+			if i.BaselineReused {
+				label(c, "复用已校验基准")
+			}
+		})
 	}
-	if i.Plan.Intent != "" {
-		u.Text(c, i.Plan.Intent).FontSize(14)
+	if j.State == jobs.Running {
+		return
 	}
-	if i.Review != "" {
-		label(c, i.Review).TextColor(accent)
-	}
-	if i.Consistency != "" {
-		label(c, "组照 · "+i.Consistency)
+	// Older single-photo trials could include a prompt to compare with themselves.
+	_, grouped := j.GroupReference(i.ID)
+	if i.Plan.Intent != "" || i.Review != "" || grouped && i.Consistency != "" {
+		expanded := i.State == jobs.Manual || j.State == jobs.Trial
+		if !expanded {
+			icon := iconRight
+			if a.showReview {
+				icon = iconDown
+			}
+			if tool(c, icon, "调整与复审记录", a.showReview).Justify(u.Start).Clicked() {
+				a.showReview = !a.showReview
+			}
+		}
+		if expanded || a.showReview {
+			u.Column(c).Gap(7).Children(func() {
+				if i.Plan.Intent != "" {
+					label(c, "调整说明")
+					u.Text(c, i.Plan.Intent).LineHeight(1.55).FontSize(13)
+				}
+				if i.Review != "" {
+					label(c, "复审意见")
+					u.Text(c, i.Review).FontSize(13).LineHeight(1.55)
+				}
+				if grouped && i.Consistency != "" {
+					label(c, "组照 · "+i.Consistency).LineHeight(1.55)
+				}
+			})
+		}
 	}
 	if j.State == jobs.Consent && k > 0 {
 		if u.Button(c, "改用此张试色").Clicked() {
@@ -377,54 +465,78 @@ func (a *Desktop) editPanel(c *u.Context, j jobs.Job, i jobs.Item, k int) {
 	}
 	if i.Output.Path != "" {
 		if i.State == jobs.Manual || i.State == jobs.Trial && (j.ReviewMode == jobs.ReviewManual || j.Preservation != "") && i.ConfirmedSHA256 != i.Output.SHA256 {
-			if u.PrimaryButton(c, "我已检查此张").Clicked() {
-				a.ask("请核对此版本的色彩、构图和保留细节，确认通过人工复核。"+j.Preservation, func() { a.run(j, "接受复核", "", k) })
+			var check u.Element
+			if i.State == jobs.Trial {
+				check = tool(c, iconCheck, "我已检查此张", false).Background(raised)
+			} else {
+				check = primary(c, iconCheck, "我已检查此张")
+			}
+			if check.Clicked() {
+				a.askFor("确认复核通过", "请核对此版本的色彩、构图和保留细节。"+j.Preservation, func() { a.run(j, "接受复核", "", k) })
 			}
 		}
 		if i.State == jobs.Reviewed && j.ReviewMode != "" && i.Output.SHA256 != i.AdoptedSHA256 {
-			if u.PrimaryButton(c, "采用此张").Clicked() {
+			if primary(c, iconCheck, "采用此张").Clicked() {
 				a.run(j, "采用版本", "", k)
 			}
 		}
 		if (j.CanPublish(i) || i.State == jobs.Delivered) && i.AdoptedSHA256 != "" {
-			a.trayButton(c, j, i)
+			row(c).Gap(6).Wrap().Children(func() {
+				if tool(c, iconLayers, "应用到组照", false).Tooltip("到照片库选择其他照片，沿用本版风格").Clicked() {
+					a.applyReference(j, i)
+				}
+				a.trayButton(c, j, i)
+			})
 			if len(j.Items) > 1 && u.Button(c, "整组已采用版本加入清单").Clicked() {
 				for _, other := range j.Items {
 					if (j.CanPublish(other) || other.State == jobs.Delivered) && other.AdoptedSHA256 != "" && !slices.ContainsFunc(a.tray, func(v jobs.VersionRef) bool { return v.PhotoID == other.ID }) {
 						a.tray = append(a.tray, versionRef(j, other))
 					}
 				}
-				a.notice = fmt.Sprintf("清单共 %d 张，已有版本保持不变", len(a.tray))
+				a.flash(fmt.Sprintf("清单共 %d 张，已有版本保持不变", len(a.tray)))
 			}
 		}
-		if j.State != jobs.Running && !j.DeliveryOnly {
-			row(c).Wrap().Children(func() {
-				if u.Button(c, "只修订此张").Clicked() {
-					a.revise(j, i, false)
-				}
-				if len(j.Items) > 1 && u.Button(c, "修订整组").Clicked() {
-					a.revise(j, i, true)
-				}
-				if a.style.Learn && u.Button(c, "不喜欢此风格").Clicked() {
-					a.feedback(j, i, false)
-				}
+		rule(c)
+		row(c).Children(func() {
+			u.Text(c, "修订").Bold()
+			spacer(c)
+			if tool(c, iconStudio, "修订设置", a.tuneRevision).Clicked() {
+				a.tuneRevision = !a.tuneRevision
+			}
+		})
+		u.TextInput(c.Key("revision"), &a.revisionText).Label("修订要求").Height(38).Placeholder("例如，天空再冷一点")
+		if a.tuneRevision {
+			row(c).Gap(6).Children(func() {
+				u.Select(c, &a.style.Style, app.Styles).Label("风格").MinWidth(0).Grow(1)
+				u.Select(c, &a.style.Strength, app.Strengths).Label("强度").MinWidth(0).Grow(1)
 			})
 			row(c).Gap(6).Children(func() {
-				u.Select(c, &a.style.Style, app.Styles).MinWidth(0).Grow(1)
-				u.Select(c, &a.style.Strength, app.Strengths).MinWidth(0).Grow(1)
+				u.Select(c, &a.review, reviews).Label("复审方式").MinWidth(0).Grow(1)
+				u.Select(c, &a.style.Delivery, app.DeliveryPresets).Label("交付尺寸").MinWidth(0).Grow(1)
 			})
-			row(c).Gap(6).Children(func() {
-				u.Select(c, &a.review, reviews).MinWidth(0).Grow(1)
-				u.Select(c, &a.style.Delivery, app.DeliveryPresets).MinWidth(0).Grow(1)
-			})
-			label(c, "下次修订使用以上设置，修改要求填在底部")
+			u.Select(c, &a.trialCount, trialOptions).Label("试色数量")
 		}
+		row(c).Wrap().Children(func() {
+			off := a.submitting || strings.TrimSpace(a.revisionText) == ""
+			if u.Button(c, "只修订此张").Disabled(off).Clicked() {
+				a.revise(j, i, false)
+			}
+			if len(j.Items) > 1 && u.Button(c, "修订整组").Disabled(off).Clicked() {
+				a.revise(j, i, true)
+			}
+			if a.style.Learn && quiet(c, "不喜欢此风格", false).Clicked() {
+				a.feedback(j, i, false)
+			}
+		})
 		if len(i.Previous) > 0 && u.Button(c, "比较自动修订").Clicked() {
 			a.openPair([]source{candidate(i.Previous[0], "上次候选"), candidate(i.Output, "自动修订")})
 			a.viewRefs = []domain.Ref{i.Ref}
 		}
 	}
-	u.Text(c, "此图版本").Bold()
+	if len(a.jobs) == 1 {
+		return
+	}
+	showVersions := false
 	for _, v := range a.jobs {
 		if v.Kind != jobs.Edit || v.DeliveryOnly {
 			continue
@@ -432,6 +544,11 @@ func (a *Desktop) editPanel(c *u.Context, j jobs.Job, i jobs.Item, k int) {
 		for _, item := range v.Items {
 			if item.ID != i.ID || item.Revision != i.Revision {
 				continue
+			}
+			if !showVersions {
+				rule(c)
+				u.Text(c, "此图版本").Bold()
+				showVersions = true
 			}
 			number := item.VersionNumber
 			if number == 0 {
@@ -479,7 +596,7 @@ func (a *Desktop) trayButton(c *u.Context, j jobs.Job, i jobs.Item) {
 			name = "替换清单中的旧版"
 		}
 	}
-	if u.Button(c, name).Clicked() {
+	if quiet(c, name, k >= 0).Clicked() {
 		switch {
 		case k < 0:
 			a.tray = append(a.tray, ref)
@@ -506,6 +623,9 @@ func (a *Desktop) assemble() {
 
 func (a *Desktop) quickPick(j jobs.Job, k int, action string) {
 	photo := j.Items[k].ID
+	if (action == "必选" || action == "排除") && a.choices(j.ID).Picks[photo] == action {
+		action = "恢复推荐"
+	}
 	if action == "撤销选片" {
 		history := a.choices(j.ID).History
 		if len(history) > 0 {

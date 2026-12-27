@@ -712,7 +712,16 @@ func (s *Service) process(ctx context.Context, j *Job) error {
 		if err != nil {
 			return fmt.Errorf("第 %d 张原片不可用或已变化，请重新确认", k+1)
 		}
-		j.Stage = fmt.Sprintf("第 %d 张 · %s", k+1, j.Kind)
+		stage := j.Kind
+		switch {
+		case j.Exporting:
+			stage = "正在导出"
+		case j.Kind == Base || j.Kind == Edit:
+			stage = "准备本地基准"
+		case j.Kind == Inspect:
+			stage = "正在识别"
+		}
+		j.Stage = fmt.Sprintf("%d / %d  ·  %s", k+1, len(j.Items), stage)
 		if err = s.checkpoint(ctx, j); err != nil {
 			return err
 		}

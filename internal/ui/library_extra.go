@@ -3,7 +3,6 @@ package ui
 import (
 	cat "autophoto/internal/adapters/catalog"
 	"autophoto/internal/adapters/media"
-	"fmt"
 	u "github.com/egoist/mygo/ui"
 	"slices"
 	"strings"
@@ -30,7 +29,7 @@ func (a *Desktop) saveSmartAlbum() {
 		if err := a.w.Library.SaveSmartAlbum(a.ctx, name, q); err != nil {
 			return err
 		}
-		a.post(func() { a.smartLoaded = false; a.loadSmartAlbums(); a.notice = "已保存动态查询" })
+		a.post(func() { a.smartLoaded = false; a.loadSmartAlbums(); a.flash("已保存智能相册「" + name + "」") })
 		return nil
 	})
 }
@@ -127,8 +126,17 @@ func (a *Desktop) cameraInfo(c *u.Context, p cat.Photo) {
 		}
 		return s
 	}
-	label(c, fmt.Sprintf("光圈 %s · 快门 %s · ISO %s · 焦距 %s", value(i.Aperture), value(i.Shutter), value(i.ISO), value(i.FocalLength)))
-	label(c, "镜头 "+value(i.Lens))
+	if i.Aperture != "" || i.Shutter != "" || i.ISO != "" || i.FocalLength != "" {
+		row(c).Children(func() {
+			for _, field := range []struct{ key, text string }{{"光圈", i.Aperture}, {"快门", i.Shutter}, {"ISO", i.ISO}, {"焦距", i.FocalLength}} {
+				u.Column(c).Gap(3).Children(func() { label(c, field.key); u.Text(c, value(field.text)).FontSize(12).SingleLine() })
+				spacer(c)
+			}
+		})
+	}
+	if i.Lens != "" {
+		label(c, i.Lens)
+	}
 	if i.HistogramPixels > 0 {
 		var peak uint64
 		for _, n := range i.Histogram {
@@ -137,7 +145,7 @@ func (a *Desktop) cameraInfo(c *u.Context, p cat.Photo) {
 		row(c).Gap(1).Height(44).AlignItems(u.End).Children(func() {
 			for _, n := range i.Histogram {
 				height := float32(n) * 40 / float32(peak)
-				u.Box(c).Width(4).Height(max(height, 1)).Background(accent)
+				u.Box(c).Grow(1).Height(max(height, 1)).Background(secondary)
 			}
 		})
 		label(c, "亮度直方图 · 本地预览")
@@ -145,12 +153,12 @@ func (a *Desktop) cameraInfo(c *u.Context, p cat.Photo) {
 }
 
 func (a *Desktop) loadGroups() {
-	if a.groupsLoaded && a.groupGeneration == a.generation {
+	if a.groupsLoaded {
 		return
 	}
 	a.groupsLoaded = true
-	gen := a.generation
-	a.groupGeneration = gen
+	a.groupGeneration++
+	gen := a.groupGeneration
 	a.work(func() error {
 		dates, events, err := a.w.Library.OrganizationGroups(a.ctx)
 		if err != nil {

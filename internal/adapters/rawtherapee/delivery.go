@@ -107,6 +107,15 @@ func PrepareDelivery(ctx context.Context, candidate Candidate, target string, op
 	})
 }
 
+// Dimensions gives the encoded pixel size for a validated preset, without upscaling.
+func (options DeliveryOptions) Dimensions(width, height int) (int, int) {
+	edge := max(width, height)
+	if options.MaxEdge > 0 && edge > options.MaxEdge {
+		return max(1, width*options.MaxEdge/edge), max(1, height*options.MaxEdge/edge)
+	}
+	return width, height
+}
+
 func encodeDelivery(ctx context.Context, contents, profile []byte, options DeliveryOptions) ([]byte, error) {
 	config, err := jpeg.DecodeConfig(bytes.NewReader(contents))
 	if err != nil || config.Width < 16 || config.Height < 16 || int64(config.Width)*int64(config.Height) > 120_000_000 {
@@ -119,10 +128,8 @@ func encodeDelivery(ctx context.Context, contents, profile []byte, options Deliv
 	if err != nil {
 		return nil, err
 	}
-	width, height := config.Width, config.Height
-	if edge := max(width, height); options.MaxEdge > 0 && edge > options.MaxEdge {
-		width = max(1, width*options.MaxEdge/edge)
-		height = max(1, height*options.MaxEdge/edge)
+	width, height := options.Dimensions(config.Width, config.Height)
+	if width != config.Width || height != config.Height {
 		resized := image.NewRGBA(image.Rect(0, 0, width, height))
 		draw.ApproxBiLinear.Scale(resized, resized.Bounds(), img, img.Bounds(), draw.Src, nil)
 		img = resized

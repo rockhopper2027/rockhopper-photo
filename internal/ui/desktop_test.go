@@ -85,7 +85,7 @@ func TestWorkspaceViews(t *testing.T) {
 	a.jobs = []jobs.Job{{ID: 1, Kind: jobs.Edit, State: jobs.Consent, Items: []jobs.Item{{Ref: domain.Ref{ID: 1, Protect: true}, State: jobs.Queued}}}}
 	a.currentJob = 1
 	tt := u.NewTester(a.View, 1040, 680)
-	for _, name := range []string{studio, "对话", "收起", settings, tasks, gallery, "整理与信息", "筛选"} {
+	for _, name := range []string{studio, "对话", "返回操作", settings, tasks, gallery, "整理与信息", "筛选"} {
 		if err := tt.Click(name); err != nil {
 			t.Fatalf("%s: %v, %v", name, err, tt.Texts())
 		}

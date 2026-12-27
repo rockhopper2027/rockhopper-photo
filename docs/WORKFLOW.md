@@ -52,6 +52,64 @@ AUTOPHOTO_TEST_DNG_HEIGHT=3648 AUTOPHOTO_TEST_DNG_ORIENTATION=6 \
   go test -tags sqlite_fts5 -timeout 15m -count=1 -v ./...
 ```
 
+## 本机 AI 桌面测试
+
+界面改动后，在已登录的 Linux 桌面执行 `make desktop-test`。涉及图片缩放、调色、裁切、对比或排版时，再用 `make desktop-live` 核对真实画面。发版前，用 Dogtail 复验解压后的客户端。测试会显示窗口，可能改变前台焦点。直接使用当前会话，不启动 Xvfb、嵌套桌面或远程桌面。仓库旧的 Xvfb 脚本用于单独的性能基准。
+
+### 安装与运行
+
+本机使用 Debian、GNOME Wayland。需要 Go、Make、系统 Python 3 和 Debian 的 `python3-venv`、`python3-gi`、`python3-dbus`、`gir1.2-atspi-2.0`、`gir1.2-gtk-3.0`、`at-spi2-core`。在仓库根目录运行，安装时需要网络。升级 MyGo 后重新执行安装命令。
+
+```sh
+make desktop-setup
+make desktop-test
+
+# 分别复验当前源码的测试构建与普通构建
+make desktop-mygo
+make desktop-dogtail
+
+# 指定发布包里的正式程序
+AUTOPHOTO_QA_APP="$PWD/dist/auto-photo-linux-amd64/auto-photo" make desktop-dogtail
+```
+
+[安装脚本](../qa/desktop/setup.sh)按项目 Go 模块版本构建 [MyGo Automation](https://github.com/egoist/mygo/blob/v0.11.1/docs/plugins/automation.md)，安装到 `~/.local/bin/mygo-automation`。[Dogtail 2.1.2](https://pypi.org/project/dogtail/2.1.2/) 使用 `~/.local/share/auto-photo-qa/venv`，共享系统 GI 绑定。在 GNOME Wayland 上缺少 Ponytail 时，脚本通过 APT 下载 Debian 包并解包到同一工具目录，使用系统的 `libei1` 等运行库。测试按需启动私有安装的助手，退出时只停止本次启动的进程。无需 sudo、开机服务或修改 GNOME 全局无障碍设置。
+
+[运行脚本](../qa/desktop/native.py)为每次运行创建临时图库，复制[三张公开样片](samples/ATTRIBUTION.md)并在结束后清理。仅测试进程设置 `NO_AT_BRIDGE=0`。不使用个人图库、模型连接或在线推理。两条自动检查分别验证以下行为。
+
+| 路径 | 操作与通过条件 |
+| --- | --- |
+| MyGo Automation | 编译带 `e2e` 标签的应用，在私有目录创建 Unix socket。看到 3 张结果后执行本地初筛，按 P 后最终名单由 0 变 1，按 Ctrl+Z 后恢复为 0。保留本次必选时的应用窗口截图 `dist/desktop-qa/picked.png`，下次运行会覆盖。 |
+| AT-SPI + Dogtail | 默认编译不含自动化插件的普通版本，也可指向实际发布包。按子进程 PID 定位应用，确认图库里有 city1.jpg，通过按钮动作进入设置，读到「模型连接」，返回图库并找到「本地初筛」。 |
+
+### AI 交互体验
+
+1. 在一个终端运行 `make desktop-live`，保留窗口。运行器打印本次 PID 和可直接复制的快照命令。MyGo 和 Dogtail 可以操作同一测试窗口，按顺序执行动作。
+2. 在另一终端读取控件，使用最新快照中的引用。以下示例中将 PID 改为本次输出的数字，`@e49` 替换为「本地初筛」实际引用。
+
+```sh
+export MYGO_AUTOMATION_SESSION=auto-photo-12345
+mygo-automation snapshot -i
+mygo-automation press @e49 --settle
+mygo-automation wait --text '撤销选片' --timeout 15000
+mygo-automation key p --settle
+mkdir -p dist
+mygo-automation screenshot "$PWD/dist/desktop-qa-live.png"
+unset MYGO_AUTOMATION_SESSION
+```
+
+3. 对后台任务等待可验证的文字或状态。对照片变化同时检查前后截图、倍率和图像来源。需要系统控件时使用 Dogtail，先按本次 PID 匹配，再查找目标控件。不要给其他应用或桌面发送全局键鼠事件。以下命令读取测试窗口的「设置」按钮，运行前将 `12345` 换成本次 PID。
+
+```sh
+NO_AT_BRIDGE=0 ~/.local/share/auto-photo-qa/venv/bin/python - 12345 <<'PY'
+import sys
+from dogtail import tree
+app = next(a for a in tree.root.children if a.get_process_id() == int(sys.argv[1]))
+print(app.child(name="设置", role_name="button"))
+PY
+```
+
+4. 记录版本、任务、操作、预期、实测及应用窗口截图，区分可复现错误与主观体验建议。关闭测试窗口或在启动终端按 Ctrl+C。保留需要的证据后再退出，临时图库和自动化会话随之清理。
+
 ## 本地交付
 
 Linux x86_64 压缩包 7,261,422 字节，SHA-256 为 `0d71094759914b09b2502c4f04f604af0eeaab5ad5407db2fa292780ba225e1b`。已验证摘要、解压、隔离安装、程序帮助入口和卸载。安装包不含模型密钥、图库、样片或显影器。

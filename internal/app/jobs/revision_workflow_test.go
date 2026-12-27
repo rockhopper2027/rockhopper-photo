@@ -284,6 +284,17 @@ func TestSelectedVersionDisambiguatesIdenticalRenders(t *testing.T) {
 	}
 }
 
+func TestManualTrialNeverAsksToCompareWithItself(t *testing.T) {
+	f := setupEditFixture(t)
+	s := f.service
+	job := createEdit(t, s, f.refs, EditOptions{Trials: 1, ReviewMode: ReviewManual})
+	job = runEdit(t, s, job, "授权", "", 0)
+	job = runEdit(t, s, job, "采用", "", 0)
+	if job.State != Manual || job.Items[0].Consistency != "" || job.Items[1].Consistency == "" {
+		t.Fatalf("inappropriate review instructions: %s, %q, %q", job.State, job.Items[0].Consistency, job.Items[1].Consistency)
+	}
+}
+
 func TestManualVersionAndMixedDelivery(t *testing.T) {
 	f := setupEditFixture(t)
 	s := f.service

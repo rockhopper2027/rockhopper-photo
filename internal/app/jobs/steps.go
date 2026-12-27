@@ -62,7 +62,7 @@ func (s *Service) ask(ctx context.Context, j *Job, role, prompt string, items ..
 			}
 		case Reviewer:
 			files = []rt.Candidate{i.Baseline, i.Output}
-			v, err := s.groupReference(j, i)
+			v, err := s.groupReference(j, i.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -281,6 +281,7 @@ func uploadCandidate(ctx context.Context, candidate rt.Candidate) ([]byte, error
 }
 
 func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, engine rt.Engine, trial bool) error {
+	position, _, _ := strings.Cut(j.Stage, "  ·  ")
 	width, height, err := media.SourceDimensions(ctx, p.Path)
 	if err != nil {
 		return err
@@ -320,6 +321,7 @@ func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, eng
 				return err
 			}
 			prompt := fmt.Sprintf("为 P1 的本地基准制定完整原片显影方案。调整意图一句话，保留肌肤、雪面纹理和高光层次，不增删内容，不点修。只有用户允许且有明显收益才裁剪，并在意图中说明。原图 %dx%d，锁定画幅=%t。只输出符合以下 schema 的单个对象，未用字段省略。%s\n%s\n用户要求：%s\n保留要求：%s\n复审建议：%s", protection.Width, protection.Height, i.Protect, editPlanSchema(j.ProfileVersion), reference, j.Prompt, j.Preservation, i.Guidance)
+			j.Stage = position + "  ·  等待模型规划"
 			b, err := s.ask(ctx, j, Planner, prompt, *i)
 			if err != nil {
 				return err
@@ -329,6 +331,7 @@ func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, eng
 				return err
 			}
 			i.Plan = plan
+			j.Stage = position + "  ·  本机显影"
 			if err = s.checkpoint(ctx, j); err != nil {
 				return err
 			}
@@ -360,13 +363,13 @@ func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, eng
 		confirmed := i.ConfirmedSHA256 != "" && i.ConfirmedSHA256 == i.Output.SHA256
 		if j.ReviewMode == ReviewManual {
 			i.Review = "已通过本地技术质检，请核对意图、保留细节和画幅"
-			if j.Representative != nil || len(j.StyleVersions) > 0 {
+			if _, ok := j.GroupReference(i.ID); ok {
 				i.Consistency = "请与已采用的组照代表图比较色调、反差和氛围"
 			}
 			finishReview(j, i, confirmed)
 			return nil
 		}
-		group, err := s.groupReference(j, *i)
+		group, err := s.groupReference(j, i.ID)
 		if err != nil {
 			return err
 		}
@@ -374,6 +377,7 @@ func (s *Service) develop(ctx context.Context, j *Job, i *Item, p cat.Photo, eng
 		if group != nil {
 			groupPrompt = `第三张为已采用的代表图。比较候选和代表图的调色取向、反差和氛围，适当允许场景和光线差异。另返回 "consistency":"pass" 或 "unsure" 和 "consistency_reason":"组照一致性依据"。`
 		}
+		j.Stage = position + "  ·  等待成片复审"
 		b, err := s.ask(ctx, j, Reviewer, fmt.Sprintf(`P1 第一张为本地基准，第二张为候选。核对用户要求、画幅、保留细节、肤色与风格。锁定画幅=%t，目标：%s，保留要求：%s，调整：%s。只输出 {"verdict":"pass","reason":"依据"}，verdict 为 pass、retry 或 unsure。不能确认的细节用 unsure，需重新调整用 retry，禁止解除保护。%s`, i.Protect, j.Prompt, j.Preservation, i.Plan.Intent, groupPrompt), *i)
 		if err != nil {
 			return err

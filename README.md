@@ -10,8 +10,8 @@
 
 ## 一组照片怎样交付
 
-1. 加入目录。在图库点「本地初筛」即可离线比较连拍。点「选片」可在授权后让模型推荐，按 P 或 X 调整名单。
-2. 选择风格和强度，点「修图」或「三种试色」。在创作空间按住 B 看基准，拖动分割线或切换版本。默认需要逐次授权。
+1. 拖入照片或目录。在照片库点「本地初筛」即可离线比较连拍。点「AI 选片」可在授权后让模型推荐，按 P 或 X 调整名单。
+2. 勾选照片，按 E 打开「修图」，选择风格和强度，再点「创建修图方案」或「三种试色」。在创作空间按住 B 看基准，按 C 分割对比。默认需要逐次授权。
 3. 采用试色后逐张检查提示，个别照片可以单独修订。用交付清单汇集不同版本，核对后导出。详见[使用提示](docs/INSTALL.md#使用提示)和[第二代显影](docs/RENDERING-V2.md)。
 
 ## 体验多场景样片
@@ -30,6 +30,8 @@ make test
 go run -tags sqlite_fts5 ./cmd/autophoto
 make package
 ```
+
+**本机桌面验收**　在已登录的 Linux 图形会话中，首次执行 `make desktop-setup`，之后用 `make desktop-test` 顺序运行 MyGo Automation 和 AT-SPI + Dogtail。用 `make desktop-live` 打开可供 AI 操作的窗口。直接使用当前桌面和临时测试图库，详见[本机 AI 桌面测试](docs/WORKFLOW.md#本机-ai-桌面测试)。
 
 可用 `-data /absolute/private/workspace` 隔离图库和配置，`-import /absolute/photos` 指定启动后导入的目录。默认状态保存在 XDG 用户数据目录下的 `auto-photo` 中。应用不监听网络端口。单个工作区只允许一个运行实例。密钥优先通过 Secret Service 保存，不可用时只保存在内存。
 

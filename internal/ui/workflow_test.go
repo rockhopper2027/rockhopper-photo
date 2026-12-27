@@ -122,8 +122,8 @@ func TestFiveHundredPhotoSelection(t *testing.T) {
 		t.Fatal("all results")
 	}
 	a.scopeChoice = "结果"
-	if len(a.scope()) != 240 {
-		t.Fatal("page")
+	if len(a.chatPhotos()) != 240 || len(a.scope()) != 500 {
+		t.Fatal("chat page choice changed the gallery selection")
 	}
 	a.show(cat.Query{MinStars: 4})
 	wait(func() bool { return !a.queryPending })
@@ -198,6 +198,25 @@ func TestStudioComparisonAndFilmstrip(t *testing.T) {
 	if err := tt.Click("加入交付清单"); err != nil || len(a.tray) != 1 {
 		t.Fatal(err, tt.Texts())
 	}
+	clickUI(t, tt, "调整与复审记录")
+	if !tt.HasText(j.Items[0].Review) || !tt.HasText(j.Items[0].Plan.Intent) {
+		t.Fatal("review inaccessible after adoption", tt.Texts())
+	}
+	clickUI(t, tt, "应用到组照")
+	if a.page != gallery || !tt.HasText("应用到已选") {
+		t.Fatal("missing target picker", tt.Texts())
+	}
+	tt.Key(0, u.KeyHome)
+	tt.Key(u.Shift, u.KeyRight)
+	clickUI(t, tt, "应用到已选")
+	if !strings.Contains(a.confirm, "另 1 张") {
+		t.Fatal("reference included among targets", a.confirm)
+	}
+	clickUI(t, tt, "取消")
+	clickUI(t, tt, "返回作品")
+	if a.page != studio || a.photoID != 1 || a.currentJob != 2 {
+		t.Fatal("lost source version", a.page, a.photoID, a.currentJob)
+	}
 }
 
 func TestFirstUseStylesAndReference(t *testing.T) {
@@ -207,7 +226,10 @@ func TestFirstUseStylesAndReference(t *testing.T) {
 	if err := tt.Click("进入照片库"); err != nil || !a.prefs.Guided {
 		t.Fatal(err, tt.Texts())
 	}
-	if err := tt.Click("设置"); err != nil || !tt.HasText("保存预算") {
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("调用与预算"); err != nil || !tt.HasText("保存预算") {
 		t.Fatal(err, tt.Texts())
 	}
 	for _, bad := range []string{"-1", "NaN", "Inf", "0.00001"} {
@@ -271,6 +293,10 @@ func TestThreeDirectionsAreDistinctUnsentProposals(t *testing.T) {
 	a.style.Style = "电影氛围"
 	a.style.Strength = "鲜明"
 	tt := u.NewTester(a.View, 1320, 840)
+	a.connections = []modelapi.Connection{conn}
+	if err := tt.Click("修图"); err != nil {
+		t.Fatal(err, tt.Texts())
+	}
 	if err := tt.Click("三种试色"); err != nil {
 		t.Fatal(err, tt.Texts())
 	}
