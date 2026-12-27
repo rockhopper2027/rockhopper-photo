@@ -33,8 +33,11 @@ type Query struct {
 	Exported, Available                                                  *bool
 	Limit, Offset                                                        int
 	RecursiveDirectory, MergePairs                                       bool
-	Supplement                                                           Evidence `json:"-"`
-	MatchesOnly                                                          bool     // Restrict Search hits without changing its scope-wide evidence counts.
+	// IncludeNames also searches the literal text in filenames. Only a local
+	// search box opts in. A filename is never evidence for a visual request.
+	IncludeNames bool
+	Supplement   Evidence `json:"-"`
+	MatchesOnly  bool     // Restrict Search hits without changing its scope-wide evidence counts.
 }
 
 type Evidence string

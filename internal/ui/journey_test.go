@@ -205,7 +205,7 @@ func TestNativeJourney(t *testing.T) {
 				t.Fatal("missing alternate")
 			}
 			// Select the second frame from the frozen results, then replace by chat.
-			click("查看名单")
+			click("全部 3 张")
 			wait("original list", func() bool { return len(a.photos) == 3 })
 			at, ok := tt.Find("frame1.ARW")
 			if !ok {
@@ -235,6 +235,9 @@ func TestNativeJourney(t *testing.T) {
 				t.Fatal("trial comparison missing")
 			}
 			tt.Key(0, u.KeyEscape)
+			if a.page != studio || !a.chat {
+				t.Fatalf("comparison did not restore studio context: %s chat %t", a.page, a.chat)
+			}
 			submit("再冷一点")
 			wait("revision", func() bool { return !a.responding && len(a.proposals) == 1 })
 			click("1   试色与修图")
@@ -266,11 +269,11 @@ func TestNativeJourney(t *testing.T) {
 			}
 			jobState(jobs.Edit, jobs.Ready)
 			click("导出 2 张")
-			wait("preflight", func() bool { return a.confirm != "" })
-			if !strings.Contains(a.confirm, "重名 0") {
-				t.Fatal(a.confirm)
+			wait("preflight", func() bool { return a.sheet != nil && a.sheet.summary != "" })
+			if !strings.Contains(a.sheet.summary, "重名 0") || !strings.Contains(a.sheet.summary, "frame1") {
+				t.Fatal(a.sheet.summary)
 			}
-			click("确认")
+			click("确认导出")
 			jobState(jobs.Edit, jobs.Done)
 			for _, i := range a.job().Items {
 				digest, e := rt.Hash(i.Receipt.Path)

@@ -6,8 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -24,14 +24,16 @@ import (
 )
 
 var (
-	bg     = u.Hex("#141516")
-	panel  = u.Hex("#1c1e20")
-	raised = u.Hex("#26292b")
-	line   = u.Hex("#34373a")
-	muted  = u.Hex("#a3a8ac")
-	ink    = u.Hex("#f3f3ef")
-	accent = u.Hex("#ffb178")
-	tint   = u.Hex("#41322a")
+	bg        = u.Hex("#131416")
+	canvas    = u.Hex("#0e0f11")
+	secondary = u.Hex("#c1c3c7")
+	panel     = u.Hex("#1a1b1e")
+	raised    = u.Hex("#25272b")
+	line      = u.Hex("#33353a")
+	muted     = u.Hex("#a0a4ab")
+	ink       = u.Hex("#f2f3f5")
+	accent    = u.Hex("#f3bc79")
+	tint      = u.Hex("#393027")
 )
 
 const (
@@ -43,16 +45,32 @@ const (
 )
 
 type Desktop struct {
+	helpOpen    bool
+	taskDetails int64
 	pagingState
 	studioState
 	libraryState
-	submitting bool
-	planID     int64
+	restoreChat bool
+	narrow      bool
+	sheet       *exportSheet
+	submitting  bool
+	planID      int64
 
-	sourceJob   int64
-	taskSources map[int64]source
-	fileFilter  string
-	composing   bool
+	sourceJob                     int64
+	taskSources                   map[int64]source
+	fileFilter                    string
+	focusSearch                   bool
+	editing, sidebarHidden        bool
+	noticeUntil                   time.Time
+	briefNotice                   string
+	importing                     bool
+	returnPage                    string
+	settingsTab                   string
+	modalTitle                    string
+	albumForm                     string
+	expandedDates, expandedEvents bool
+	expandedEvidence              bool
+	resumeAfterSetup              bool
 
 	matched      int
 	queryPending bool
@@ -71,7 +89,7 @@ type Desktop struct {
 	page, previous, notice                   string
 	confirm                                  string
 	accept                                   func()
-	grid                                     u.GridState
+	grid                                     photoGrid
 	selection                                u.Selection[int64]
 	pos                                      int
 	photos                                   []cat.Photo
@@ -94,6 +112,7 @@ type Desktop struct {
 	loading                                  int
 	compare, full, immersive                 bool
 	x, y                                     float32
+	detail                                   detailPoint
 	pair                                     []source
 	currentJob                               int64
 	jobs                                     []jobs.Job
@@ -120,26 +139,25 @@ func New(ctx context.Context, w *app.Workspace) *Desktop {
 	t.SurfacePressed = tint
 	t.Accent = accent
 	t.AccentText = bg
+	t.AccentHover = u.Hex("#ffce92")
+	t.AccentPressed = u.Hex("#dfa566")
+	t.InactiveAccent = accent
+	t.Selection = u.Hex("#76522f")
+	t.Scrollbar = u.Hex("#505257")
+	t.ScrollbarWidth = 4
+	t.FocusRingWidth = 1.5
+	t.TooltipDelay = 420 * time.Millisecond
 	t.Text = ink
 	t.TextMuted = muted
 	t.Border = line
 	t.Focus = accent
-	t.Radius = 6
+	t.Radius = 7
 	t.FontSize = 14
 	a := &Desktop{w: w, ctx: ctx, theme: &t, page: gallery, pos: -1, pictures: map[string]*picture{}, approvals: map[string]bool{}, trialCount: "试色 1 张", prefs: w.Preferences()}
-	a.grid.Selected = &a.pos
-	a.grid.Selection = &a.selection
-	a.grid.Key = func(i int) any {
-		if i >= 0 && i < len(a.photos) {
-			return a.photos[i].ID
-		}
-		return int64(-1)
-	}
-	a.grid.Label = func(i int) string {
-		if i >= 0 && i < len(a.photos) {
-			return a.photos[i].Name
-		}
-		return ""
+	a.grid.anchor = -1
+	a.thumbSize = a.prefs.ThumbnailSize
+	if !slices.Contains(thumbSizes, a.thumbSize) {
+		a.thumbSize = "中"
 	}
 	a.initStudio()
 	a.resetFilters()
@@ -177,7 +195,14 @@ func (a *Desktop) work(fn func() error) {
 		}
 	})
 }
-func (a *Desktop) ask(msg string, confirm func()) { a.confirm = msg; a.accept = confirm }
+func (a *Desktop) ask(msg string, confirm func()) { a.askFor("确认操作", msg, confirm) }
+func (a *Desktop) askFor(name, msg string, confirm func()) {
+	a.modalTitle, a.confirm, a.accept = name, msg, confirm
+}
+func (a *Desktop) flash(msg string) {
+	a.notice, a.briefNotice = msg, msg
+	a.noticeUntil = time.Now().Add(4 * time.Second)
+}
 func (a *Desktop) choose(title string, dir bool, next func(string)) {
 	a.work(func() error {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: title, Directory: dir, CreateDirectories: dir, Parent: a.win})
@@ -193,15 +218,18 @@ func (a *Desktop) importDir(dir string) {
 		a.notice = err.Error()
 		return
 	}
-	a.notice = "正在本机索引 " + filepath.Base(path)
-	if !slices.Contains(a.prefs.Folders, path) {
-		a.prefs.Folders = append(a.prefs.Folders, path)
-		if err = a.w.Set(a.prefs); err != nil {
-			a.notice = err.Error()
-			return
-		}
+	if a.importing {
+		a.notice = "正在读取照片，请稍后再加入新目录"
+		return
 	}
-	a.show(cat.Query{Directory: path, RecursiveDirectory: a.recursive})
+	if info, err := os.Stat(path); (err != nil || !info.IsDir()) && !slices.Contains(a.prefs.Folders, path) {
+		a.notice = "无法打开照片目录，请检查路径或磁盘连接"
+		return
+	}
+	a.notice = ""
+	a.importing = true
+	a.wizard = false
+	a.browse(cat.Query{Directory: path, RecursiveDirectory: a.recursive})
 	recursive := a.recursive
 	a.work(func() error {
 		var last time.Time
@@ -212,32 +240,99 @@ func (a *Desktop) importDir(dir string) {
 		result, err := importer(a.ctx, path, func(r cat.ImportResult) {
 			if time.Since(last) > 400*time.Millisecond {
 				last = time.Now()
-				a.post(func() { a.notice = fmt.Sprintf("正在索引 · 已加入 %d 张", r.Added); a.reload() })
+				a.post(func() {
+					if a.query.Directory == path && a.page == gallery {
+						a.reload()
+					}
+				})
 			}
 		})
 		if err != nil {
-			a.post(a.reload)
+			a.post(func() { a.importing = false; a.reload() })
 			return err
 		}
 		a.post(func() {
-			a.notice = fmt.Sprintf("已加入 %d 张 · 重复 %d · 更新 %d · 不可读取 %d · 缺失 %d", result.Added, result.Duplicates, result.Updated, result.Damaged, result.Missing)
+			a.importing = false
+			a.groupsLoaded = false
+			if err := a.rememberFolder(path, recursive); err != nil {
+				a.notice = err.Error()
+				a.reload()
+				return
+			}
+			summary := fmt.Sprintf("已加入 %d 张", result.Added)
+			if result.Updated > 0 {
+				summary += fmt.Sprintf("   ·   已更新 %d 张", result.Updated)
+			}
+			if result.Duplicates > 0 {
+				summary += fmt.Sprintf("   ·   已在图库 %d 张", result.Duplicates)
+			}
+			if result.Damaged+result.Missing > 0 {
+				a.notice = fmt.Sprintf("%s   ·   无法读取 %d 张，缺失 %d 张", summary, result.Damaged, result.Missing)
+			} else if a.page == gallery && a.query.Directory == path {
+				a.flash(summary)
+			}
 			a.reload()
 		})
 		return nil
 	})
 }
+
+// Store the recursive choice with the folder rather than applying the last
+// import mode to every folder when the user switches between shoots.
+func (a *Desktop) rememberFolder(path string, recursive bool) error {
+	p := a.prefs
+	p.Guided = true
+	if !slices.Contains(p.Folders, path) {
+		p.Folders = append(slices.Clone(p.Folders), path)
+	}
+	if recursive != slices.Contains(p.RecursiveFolders, path) {
+		p.RecursiveFolders = slices.Clone(p.RecursiveFolders)
+		if recursive {
+			p.RecursiveFolders = append(p.RecursiveFolders, path)
+		} else {
+			p.RecursiveFolders = slices.DeleteFunc(p.RecursiveFolders, func(dir string) bool { return dir == path })
+		}
+	}
+	if err := a.w.Set(p); err != nil {
+		return err
+	}
+	a.prefs = p
+	return nil
+}
+
 func (a *Desktop) show(q cat.Query) {
+	if q.IDs == nil || !slices.Equal(q.IDs, a.query.IDs) {
+		a.clearRoster()
+	}
+	if a.page == viewer {
+		a.nav(gallery)
+	}
+	a.immersive = false
 	a.page = gallery
-	a.grid.ScrollTo(0, u.Start)
-	a.pos = -1
+	if q.Directory != "" {
+		a.recursive = q.RecursiveDirectory
+	}
 	a.selection.Clear()
 	a.picked = nil
-	a.enterPage = 0
 	a.only = false
-	a.details = false
+	a.smartID = 0
+	a.searchFocused = false
+	a.details, a.editing, a.filters = false, false, false
+	a.grid.focus = !a.chat
+	a.replaceResults(q)
+	a.syncFilters()
+}
+
+// Searching and sorting replace the visible results, not the working set.
+func (a *Desktop) replaceResults(q cat.Query) {
+	a.rememberSelection()
+	a.grid.reset()
+	a.pos = -1
+	a.enterPage = 0
+	a.expandedEvidence = false
+	a.extraHits = nil
 	a.scopeChoice = ""
 	a.query = q
-	a.syncFilters()
 	a.queryPending = true
 	a.photos = nil
 	a.evidence = cat.SearchResult{}
@@ -255,7 +350,7 @@ func (a *Desktop) reload() {
 	q.Limit = pageSize
 	a.rememberSelection()
 	if a.only {
-		q.IDs = ids(a.chosen())
+		q = cat.Query{IDs: ids(a.chosen()), Sort: q.Sort, Limit: pageSize, Offset: q.Offset}
 	}
 	var offscreen []int64
 	for id := range a.picked {
@@ -298,7 +393,7 @@ func (a *Desktop) reload() {
 			for _, h := range evidence.Hits {
 				if h.Evidence == cat.Match {
 					photos = append(photos, h.Photo)
-					basis[h.Photo.ID] = map[string]string{"manual tags": "人工标签", "model description, tags or evidence": "模型建议或描述 · 待核对", "local fields": "本地字段"}[h.Basis]
+					basis[h.Photo.ID] = map[string]string{"filename": "文件名", "manual tags": "人工标签", "model description, tags or evidence": "模型建议或描述 · 待核对", "local fields": "本地字段"}[h.Basis]
 				}
 			}
 		} else {
@@ -311,16 +406,18 @@ func (a *Desktop) reload() {
 			if gen != a.generation {
 				return
 			}
-			if q.IDs != nil && q.Sort == "" {
-				positions := map[int64]int{}
-				for k, id := range q.IDs {
-					positions[id] = k
+			if current := a.current(); current.ID != 0 {
+				previous := a.pos
+				a.pos = slices.IndexFunc(photos, func(p cat.Photo) bool { return p.ID == current.ID })
+				if a.pos < 0 && a.page == viewer && len(a.pair) == 0 {
+					if len(photos) == 0 && q.Offset == 0 {
+						a.nav(gallery)
+					} else {
+						a.pos = min(previous, len(photos)-1)
+					}
+					a.full = false
+					a.x, a.y = 0, 0
 				}
-				slices.SortStableFunc(photos, func(x, y cat.Photo) int { return positions[x.ID] - positions[y.ID] })
-			}
-			if a.current().ID != 0 {
-				oldID := a.current().ID
-				a.pos = slices.IndexFunc(photos, func(p cat.Photo) bool { return p.ID == oldID })
 			}
 			for _, p := range refreshed {
 				if old, ok := a.picked[p.ID]; ok && old.photo.Revision == p.Revision {
@@ -342,7 +439,11 @@ func (a *Desktop) reload() {
 			a.matched = matched
 			a.queryPending = false
 			if a.query.Offset >= matched && a.query.Offset > 0 {
-				a.query.Offset = 0
+				a.query.Offset = max(0, matched-1) / pageSize * pageSize
+				if a.page == viewer {
+					a.enterPage = -1
+				}
+				a.queryPending = true
 				a.reload()
 				return
 			}
@@ -370,7 +471,10 @@ func (a *Desktop) scope() []cat.Photo {
 	if a.page == viewer && a.current().ID != 0 {
 		return []cat.Photo{a.current()}
 	}
-	if a.selection.Len() == 0 || a.scopeChoice == "结果" {
+	if a.only && a.selection.Len() == 0 {
+		return nil
+	}
+	if a.selection.Len() == 0 {
 		return a.photos
 	}
 	return a.chosen()
@@ -379,157 +483,65 @@ func (a *Desktop) scopeLabel() string {
 	if a.page == viewer && a.current().ID != 0 {
 		return "当前照片"
 	}
-	if a.selection.Len() > 0 && a.scopeChoice != "结果" {
+	if a.selection.Len() > 0 {
 		return fmt.Sprintf("已选 %d 张", a.selection.Len())
 	}
+	return a.pageLabel()
+}
+func (a *Desktop) pageLabel() string {
 	if a.matched > len(a.photos) {
 		return fmt.Sprintf("本页 %d 张", len(a.photos))
 	}
 	return fmt.Sprintf("结果 %d 张", len(a.photos))
 }
 func (a *Desktop) nav(page string) {
+	if page == settings {
+		if a.page != settings {
+			a.returnPage = a.page
+			a.config.profile = a.prefs.Profile
+			a.config.defaultReview = reviews[0]
+			if a.prefs.ManualReview {
+				a.config.defaultReview = reviews[1]
+			}
+		}
+		a.page = settings
+		a.notice = ""
+		a.refreshConnections()
+		a.usage()
+		return
+	}
+	if a.page == viewer {
+		if a.restoreChat && page == a.previous {
+			a.chat = true
+		}
+		if page == gallery && a.followCurrent && a.selection.Len() == 1 && a.current().ID != 0 {
+			a.selectFrame(a.pos, 0)
+		}
+		a.viewerEdit, a.showCamera, a.followCurrent = false, false, false
+	}
+	a.restoreChat = false
 	a.page = page
+	a.returnPage = ""
+	a.resumeAfterSetup = false
+	a.filters = false
+	a.notice = ""
+	if page == gallery {
+		a.grid.focus = !a.chat
+		if a.previous == gallery && a.pos >= 0 {
+			a.grid.ScrollIntoView(a.pos)
+		}
+	}
 	a.viewRefs = nil
 	a.pair = nil
 	a.immersive = false
 	if page == tasks || page == studio {
+		a.matchStyle = nil
+		if page == studio && a.narrow && a.job().State == jobs.Consent {
+			a.closeChat()
+		}
 		a.refreshJobs()
 	}
-	if page == settings {
-		a.refreshConnections()
-		a.usage()
-	}
-}
-func row(c *u.Context) u.Element             { return u.Row(c).Gap(8).AlignItems(u.Center) }
-func label(c *u.Context, v string) u.Element { return u.Text(c, v).FontSize(12).TextColor(muted) }
-func title(c *u.Context, v string) u.Element { return u.Text(c, v).FontSize(20) }
-func spacer(c *u.Context)                    { u.Box(c).Grow(1) }
-func quiet(c *u.Context, name string, active bool) u.Element {
-	b := u.Button(c, name).Border(0, line).Height(32).PaddingX(12)
-	if active {
-		b.Background(tint).TextColor(accent)
-	} else if !b.Hovered() {
-		b.Background(u.RGBA(0, 0, 0, 0)).TextColor(muted)
-	}
-	return b
-}
-func (a *Desktop) View(c *u.Context) {
-	c.SetTheme(a.theme)
-	a.frame++
-	if c.Shortcut(u.Ctrl, u.KeyK) {
-		a.focus = true
-		a.immersive = false
-	}
-	if c.Shortcut(0, u.KeyEscape) {
-		switch {
-		case a.confirm != "":
-			a.confirm = ""
-			a.accept = nil
-		case a.immersive:
-			a.immersive = false
-		case a.page == viewer:
-			a.nav(a.previous)
-		case a.chat:
-			a.chat = false
-		default:
-			a.selection.Clear()
-			if a.only {
-				a.only = false
-				a.reload()
-			}
-			a.details = false
-		}
-	}
-	u.Column(c).Fill().Background(bg).Children(func() {
-		if !a.immersive {
-			row(c).Height(62).PaddingX(20).Gap(12).Background(panel).Children(func() {
-				u.Image(c, mark).Size(30, 30)
-				u.Text(c, "Auto Photo").Bold().FontSize(18).MarginEnd(32)
-				for _, p := range []string{gallery, studio} {
-					if quiet(c, p, a.page == p).Clicked() {
-						a.nav(p)
-					}
-				}
-				spacer(c)
-				if len(a.jobs) > 0 && a.jobs[0].State == jobs.Running {
-					label(c, a.jobs[0].Stage).TextColor(accent)
-				}
-				if a.page == gallery && !a.wizard && a.matched > len(a.photos) && !a.only {
-					if quiet(c, fmt.Sprintf("选中全部 %d 张", a.matched), false).Disabled(a.queryPending).Clicked() {
-						a.selectResults()
-					}
-				}
-				if quiet(c, tasks, a.page == tasks).Clicked() {
-					a.nav(tasks)
-				}
-				if quiet(c, "设置", a.page == settings).Clicked() {
-					a.nav(settings)
-				}
-				if u.PrimaryButton(c, "＋  加入目录").Height(34).Clicked() {
-					a.choose("选择照片目录", true, a.importDir)
-				}
-			})
-		}
-		u.Row(c).AlignItems(u.Stretch).Grow(1).MinHeight(0).Children(func() {
-			u.Column(c).Grow(1).MinWidth(0).Clip().Children(func() {
-				switch a.page {
-				case viewer:
-					a.viewPhoto(c)
-				case settings:
-					a.settings(c)
-				case tasks:
-					a.taskPage(c)
-				case studio:
-					a.studioPage(c)
-				default:
-					if a.wizard {
-						a.firstUse(c)
-					} else {
-						a.library(c)
-					}
-				}
-			})
-			if a.chat && !a.immersive {
-				a.chatPanel(c)
-			}
-		})
-		if !a.immersive {
-			if a.confirm != "" {
-				row(c).Padding(12, 20).Background(tint).Children(func() {
-					u.Text(c, a.confirm).Grow(1).MinWidth(0).FontSize(13)
-					if u.Button(c, "取消").Clicked() {
-						a.confirm = ""
-						a.accept = nil
-					}
-					if u.PrimaryButton(c, "确认").Clicked() && a.accept != nil {
-						fn := a.accept
-						a.accept = nil
-						a.confirm = ""
-						fn()
-					}
-				})
-			} else if a.notice != "" {
-				row(c).Padding(5, 20).Background(raised).Children(func() {
-					u.Text(c, a.notice).FontSize(13).Grow(1).MinWidth(0)
-					if quiet(c, "关闭", false).Clicked() {
-						a.notice = ""
-					}
-				})
-			}
-			if a.page == gallery && !a.wizard && len(a.photos) > 0 && !a.chat {
-				a.creativeBar(c)
-			}
-			a.composer(c)
-		}
-	})
-	a.trim()
-	if a.win != nil {
-		if a.tidy == nil {
-			a.tidy = time.AfterFunc(3*time.Second, debug.FreeOSMemory)
-		} else {
-			a.tidy.Reset(3 * time.Second)
-		}
-	}
+
 }
 func short(s string, n int) string {
 	r := []rune(strings.TrimSpace(s))
@@ -539,4 +551,4 @@ func short(s string, n int) string {
 	return string(r)
 }
 
-var mark = u.MustParseSVG([]byte(`<svg width="36" height="36" viewBox="0 0 36 36"><g fill="#ffb178"><path d="M18 1a17 17 0 0 1 13 6H14zM32 9a17 17 0 0 1 2 15L24 9zM33 26a17 17 0 0 1-13 9l9-15zM17 35A17 17 0 0 1 5 29h17zM4 27A17 17 0 0 1 2 12l10 15zM3 10A17 17 0 0 1 16 1L7 16z"/></g></svg>`))
+var mark = u.MustParseSVG([]byte(`<svg width="36" height="36" viewBox="0 0 36 36"><g fill="#f3bc79"><path d="M18 1a17 17 0 0 1 13 6H14zM32 9a17 17 0 0 1 2 15L24 9zM33 26a17 17 0 0 1-13 9l9-15zM17 35A17 17 0 0 1 5 29h17zM4 27A17 17 0 0 1 2 12l10 15zM3 10A17 17 0 0 1 16 1L7 16z"/></g></svg>`))

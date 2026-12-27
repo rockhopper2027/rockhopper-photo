@@ -49,30 +49,32 @@ func (s *Service) reusableBaseline(ctx context.Context, j Job, i Item, protectio
 	return rt.Candidate{}, false
 }
 
-func (s *Service) groupReference(j *Job, item Item) (*Version, error) {
-	if j.Representative != nil && j.Representative.PhotoID != item.ID {
-		v, err := s.version(*j.Representative)
-		if err != nil {
-			return nil, err
-		}
-		if !v.Adopted {
-			return nil, errors.New("代表图版本未采用")
-		}
-		return &v, nil
+// GroupReference chooses the same distinct comparison photo for manual and AI review.
+func (j *Job) GroupReference(photoID int64) (VersionRef, bool) {
+	if j.Representative != nil && j.Representative.PhotoID != photoID {
+		return *j.Representative, true
 	}
 	for _, ref := range j.StyleVersions {
-		if ref.PhotoID != item.ID {
-			v, err := s.version(ref)
-			if err != nil {
-				return nil, err
-			}
-			if !v.Adopted {
-				return nil, errors.New("试色代表图版本未采用")
-			}
-			return &v, nil
+		if ref.PhotoID != photoID {
+			return ref, true
 		}
 	}
-	return nil, nil
+	return VersionRef{}, false
+}
+
+func (s *Service) groupReference(j *Job, photoID int64) (*Version, error) {
+	ref, ok := j.GroupReference(photoID)
+	if !ok {
+		return nil, nil
+	}
+	v, err := s.version(ref)
+	if err != nil {
+		return nil, err
+	}
+	if !v.Adopted {
+		return nil, errors.New("代表图版本未采用")
+	}
+	return &v, nil
 }
 
 func (s *Service) planReference(j *Job, i *Item) (string, error) {

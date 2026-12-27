@@ -63,11 +63,26 @@ func run() error {
 	}
 	a := desktop.New(ctx, workspace)
 	mygo.App.WhenReady(func() {
-		win := mygo.NewWindow(mygo.WindowOptions{Title: "Auto Photo", Width: 1320, Height: 860, MinWidth: 1040, MinHeight: 680, Content: ui.View(a.View)})
+		area := mygo.Screen.PrimaryDisplay().WorkArea
+		width, height := initialSize(area.Width, area.Height)
+		win := mygo.NewWindow(mygo.WindowOptions{Title: "Auto Photo", Width: width, Height: height, MinWidth: 1040, MinHeight: 680, Content: ui.View(a.View)})
 		a.Start(win, *folder)
 	})
 	err = mygo.App.Run()
 	cancel()
 	a.Wait()
 	return err
+}
+
+// Keep the title bar and desktop controls accessible on laptop displays.
+// A compositor may not advertise a work area before the first window.
+func initialSize(workWidth, workHeight int) (int, int) {
+	width, height := 1320, 860
+	if workWidth > 0 {
+		width = max(1040, min(width, workWidth-36))
+	}
+	if workHeight > 0 {
+		height = max(680, min(height, workHeight-60))
+	}
+	return width, height
 }

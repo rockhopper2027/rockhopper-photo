@@ -170,7 +170,7 @@ func baseQuery(q Query) (string, []any, string, error) {
 
 func contentSQL(terms []string) (string, []any) {
 	if len(terms) == 0 {
-		return "'match' AS outcome", nil
+		return "'match'", nil
 	}
 	var matches, nonmatches []string
 	var args []any
@@ -203,7 +203,7 @@ func contentSQL(terms []string) (string, []any) {
 	}
 	all := strings.Join(matches, " AND ")
 	no := strings.Join(nonmatches, " OR ")
-	return "CASE WHEN " + no + " THEN 'no_match' WHEN " + all + " THEN 'match' WHEN r.id IS NULL THEN 'unrecognized' WHEN r.problem<>'' THEN 'failed' ELSE 'insufficient' END AS outcome", args
+	return "CASE WHEN " + no + " THEN 'no_match' WHEN " + all + " THEN 'match' WHEN r.id IS NULL THEN 'unrecognized' WHEN r.problem<>'' THEN 'failed' ELSE 'insufficient' END", args
 }
 
 // SQLite parameters for content are numbered, with structural parameters following
@@ -224,7 +224,20 @@ func searchSQL(q Query) (string, []any, string, error) {
 		position = ",snap.position"
 		order = "scoped.position"
 	}
-	return "(SELECT p.id AS photo_id," + content + position + " FROM catalog_photos p " + join + latestJoin +
+	if q.IncludeNames && len(terms) > 0 {
+		// Use the original spelling, before mapping labels such as "people"
+		// to their canonical meaning. instr treats % and _ as literals.
+		name := strings.TrimSpace(strings.Join(append([]string{q.Text}, q.Terms...), " "))
+		values = append(values, name)
+		arg := fmt.Sprintf("lower(?%d)", len(values))
+		at := "instr(lower(p.name)," + arg + ")"
+		content = "CASE WHEN " + at + ">0 THEN 'match' ELSE " + content + " END"
+		position += ", CASE WHEN lower(p.name)=" + arg + " THEN 0 WHEN " + at + "=1 THEN 1 WHEN " + at + ">0 THEN 2 ELSE 3 END AS name_priority"
+		if q.IDs == nil && q.Sort == "" {
+			order = "scoped.name_priority," + order
+		}
+	}
+	return "(SELECT p.id AS photo_id," + content + " AS outcome" + position + " FROM catalog_photos p " + join + latestJoin +
 		" WHERE " + where + ")", append(append(values, ids...), args...), order, nil
 }
 
@@ -314,6 +327,9 @@ func (c *Catalog) Search(ctx context.Context, q Query) (SearchResult, error) {
 		WHEN 'failed' THEN 'recognition failed'
 		ELSE 'insufficient evidence' END`
 		args = append(args, jsonValue(terms), len(terms))
+		if q.IncludeNames {
+			basis = "CASE WHEN scoped.name_priority<3 THEN 'filename' ELSE " + basis + " END"
+		}
 	}
 	if q.IDs == nil || q.Sort != "" {
 		order = "(scoped.outcome<>'match')," + order

@@ -36,6 +36,9 @@ type Preferences struct {
 	Profile             StyleProfile
 	Guided              bool
 	Folders             []string
+	RecursiveFolders    []string
+	ThumbnailSize       string
+	ManualReview        bool
 	Engine, Destination string
 	CacheMB             int64
 }
@@ -248,6 +251,9 @@ func (w *Workspace) Preflight(ctx context.Context, j jobs.Job, dir string) (stri
 	if !filepath.IsAbs(dir) {
 		return "", errors.New("请选择交付目录")
 	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return "", errors.New("交付目录不存在或无法打开，请选择其他目录")
+	}
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(dir, &st); err != nil {
 		return "", err
@@ -255,6 +261,8 @@ func (w *Workspace) Preflight(ctx context.Context, j jobs.Job, dir string) (stri
 	free := int64(st.Bavail) * int64(st.Bsize)
 	var required int64
 	count, conflicts := 0, 0
+	var names []string
+	seen := map[string]bool{}
 	for _, i := range j.Items {
 		if !j.CanPublish(i) {
 			continue
@@ -263,13 +271,25 @@ func (w *Workspace) Preflight(ctx context.Context, j jobs.Job, dir string) (stri
 		if err != nil {
 			return "", err
 		}
-		if _, err = os.Lstat(filepath.Join(dir, j.Filename(i, p))); err == nil || !os.IsNotExist(err) {
+		name := j.Filename(i, p)
+		if len(names) < 3 {
+			names = append(names, name)
+		}
+		if _, err = os.Lstat(filepath.Join(dir, name)); seen[name] || !os.IsNotExist(err) {
 			conflicts++
 		}
+		seen[name] = true
 		required += i.Bytes
 		count++
 	}
-	summary := fmt.Sprintf("交付 %d 张 · 需 %.1f MB · 可用 %.1f MB · 重名 %d\n%s", count, float64(required)/1e6, float64(free)/1e6, conflicts, dir)
+	if count > len(names) {
+		names = append(names, fmt.Sprintf("以及另外 %d 张", count-len(names)))
+	}
+	sizeLabel := "预计"
+	if j.Delivery.MaxEdge > 0 || j.Delivery.JPEGQuality != 0 {
+		sizeLabel = "按原尺寸预留"
+	}
+	summary := fmt.Sprintf("%s %.1f MB   ·   可用 %.1f GB   ·   重名 %d\n%s", sizeLabel, float64(required)/1e6, float64(free)/1e9, conflicts, strings.Join(names, "\n"))
 	if (conflicts > 0 && j.ReviewMode == "") || count == 0 || required > free {
 		return "", errors.New(summary + "\n请检查空间、名单或选择其他目录")
 	}
